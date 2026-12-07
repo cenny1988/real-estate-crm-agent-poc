@@ -424,3 +424,44 @@ def test_when_comparing_single_vs_multi_evaluations_returns_ab_report_with_all_g
     assert "avg_latency_ms_delta" in body["deltas"]
     assert "grounding_score_pct_delta" in body["deltas"]
     assert "p95_latency_ms_delta" in body["deltas"]
+
+
+def test_when_calling_agui_sse_endpoint_streams_typed_events_and_enforces_tenant_isolation(
+    isolated_settings: Settings,
+) -> None:
+    client = TestClient(create_app(isolated_settings))
+    headers = {
+        "X-Tenant-Id": "agenzia-milano",
+        "X-Project-Id": "proj-milano-uffici",
+        "X-Actor-Id": "consultant-luca",
+        "X-Actor-Role": "consultant",
+    }
+
+    bad_req = client.post(
+        "/api/v1/ag-ui",
+        headers=headers,
+        json={"threadId": "t-1", "messages": [{"id": "m1", "role": "assistant", "content": "ciao"}]},
+    )
+    assert bad_req.status_code == 422
+
+    resp = client.post(
+        "/api/v1/ag-ui",
+        headers=headers,
+        json={
+            "threadId": "agui-session-1",
+            "runId": "run-test-1",
+            "messages": [{"id": "u1", "role": "user", "content": "Dammi i dettagli di OFF-104 e LUX-901"}],
+            "state": {"tenantId": "agenzia-roma", "projectId": "proj-milano-luxury", "topology": "single"},
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    raw = resp.text
+    assert '"type": "RUN_STARTED"' in raw
+    assert '"type": "STEP_STARTED"' in raw
+    assert '"type": "TOOL_CALL_START"' in raw
+    assert '"type": "TEXT_MESSAGE_CONTENT"' in raw
+    assert '"type": "RUN_FINISHED"' in raw
+    assert "data: [DONE]" in raw
+    assert "OFF-104" in raw
+    assert "Montenapoleone" not in raw

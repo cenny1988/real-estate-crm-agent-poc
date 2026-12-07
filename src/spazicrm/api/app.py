@@ -1,22 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from spazicrm.agent.graph import SpaziCRMAgentService
 from spazicrm.agent.state import AgentResponse
 from spazicrm.api.schemas import (
+    AguiRunRequest,
     ApprovalDecisionRequest,
     ChatRequest,
     EvalRunRequest,
@@ -264,6 +268,77 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ctx=ctx,
             session_id=body.session_id,
             topology_override=topology,
+        )
+
+    @app.post("/api/v1/ag-ui")
+    async def agui_stream(
+        body: AguiRunRequest,
+        ctx: TenantContext = Depends(resolve_tenant_context),
+    ) -> StreamingResponse:
+        user_messages = [m for m in body.messages if m.role == "user" and m.content.strip()]
+        if not user_messages:
+            raise HTTPException(
+                status_code=422,
+                detail="Nessun messaggio con role='user' presente nella richiesta AG-UI.",
+            )
+        prompt = user_messages[-1].content.strip()
+        raw_topo = body.state.get("topology")
+        topology = (
+            raw_topo
+            if raw_topo in ("single", "multi") and (cfg.app_mode == "simulated" or ctx.role == "admin")
+            else None
+        )
+        run_id = body.runId or f"run_{uuid.uuid4().hex[:10]}"
+        message_id = f"msg_{uuid.uuid4().hex[:10]}"
+
+        response = await asyncio.to_thread(
+            service.invoke,
+            prompt=prompt,
+            ctx=ctx,
+            session_id=body.threadId,
+            topology_override=topology,
+        )
+
+        def _sse(payload: dict[str, Any]) -> str:
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        async def event_generator() -> AsyncIterator[str]:
+            yield _sse({"type": "RUN_STARTED", "threadId": body.threadId, "runId": run_id})
+            for step in response.graph_steps:
+                yield _sse({"type": "STEP_STARTED", "stepName": step})
+                yield _sse({"type": "STEP_FINISHED", "stepName": step})
+            for idx, tc in enumerate(response.tool_calls):
+                tc_id = f"tc_{idx + 1}"
+                yield _sse({"type": "TOOL_CALL_START", "toolCallId": tc_id, "toolCallName": tc.get("tool_name", "tool")})
+                yield _sse(
+                    {
+                        "type": "TOOL_CALL_ARGS",
+                        "toolCallId": tc_id,
+                        "delta": json.dumps(tc.get("arguments", {}), ensure_ascii=False),
+                    }
+                )
+                yield _sse({"type": "TOOL_CALL_RESULT", "toolCallId": tc_id, "result": tc.get("output", {})})
+                yield _sse({"type": "TOOL_CALL_END", "toolCallId": tc_id})
+            yield _sse({"type": "TEXT_MESSAGE_START", "messageId": message_id, "role": "assistant"})
+            text = response.answer
+            chunk_size = 24
+            for offset in range(0, len(text), chunk_size):
+                yield _sse(
+                    {
+                        "type": "TEXT_MESSAGE_CONTENT",
+                        "messageId": message_id,
+                        "delta": text[offset : offset + chunk_size],
+                    }
+                )
+                await asyncio.sleep(0.008)
+            yield _sse({"type": "TEXT_MESSAGE_END", "messageId": message_id})
+            yield _sse({"type": "RUN_FINISHED", "threadId": body.threadId, "runId": run_id})
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @app.get("/api/v1/crm/properties")
