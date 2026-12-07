@@ -88,6 +88,7 @@ class SpaziCRMAgentService:
 
         trace_sink: list[dict[str, Any]] = []
         citation_sink: list[dict[str, Any]] = []
+        injection_events: list[dict[str, str]] = []
         crm_tools = build_crm_tools(ctx, self.gateway, trace_sink)
         policy_tools = build_policy_kb_tools(ctx, self.kb_provider, trace_sink, citation_sink)
         all_tools = crm_tools + policy_tools
@@ -101,6 +102,9 @@ class SpaziCRMAgentService:
             all_tools=all_tools,
             tool_map=tool_map,
             topology=topology,
+            injection_events=injection_events,
+            trace_sink=trace_sink,
+            citation_sink=citation_sink,
         )
 
         initial_state: AgentState = {
@@ -173,8 +177,10 @@ class SpaziCRMAgentService:
         )
 
         security_audit: list[dict[str, str]] = []
+        pending_approval: dict[str, Any] | None = None
         for tc in trace_sink:
-            if tc.get("output", {}).get("found") is False:
+            tc_out = tc.get("output") or {}
+            if tc_out.get("found") is False or tc_out.get("unavailable_ids"):
                 security_audit.append(
                     {
                         "event": "resource_not_found_in_authorized_scope",
@@ -183,6 +189,9 @@ class SpaziCRMAgentService:
                         "project_id": ctx.project_id,
                     }
                 )
+            if tc.get("tool_name") == "request_deal_approval" and tc_out.get("requires_approval"):
+                pending_approval = tc_out.get("approval")
+        security_audit.extend(injection_events)
         if guard_in.get("action") == "GUARDRAIL_INTERVENED":
             security_audit.append(
                 {
@@ -196,9 +205,11 @@ class SpaziCRMAgentService:
         guardrails_bundle = {
             "input": guard_in,
             "output": guard_out,
+            "indirect_injection_neutralized": bool(injection_events),
             "intervened": (
                 guard_in.get("action") == "GUARDRAIL_INTERVENED"
                 or guard_out.get("action") == "GUARDRAIL_INTERVENED"
+                or bool(injection_events)
             ),
             "security_audit": security_audit,
         }
@@ -239,6 +250,7 @@ class SpaziCRMAgentService:
             tool_calls=trace_sink,
             memory_events=memory_events,
             guardrails=guardrails_bundle,
+            pending_approval=pending_approval,
             margin_guard=margin_decision,
             usage_billing=usage_record,
             graph_steps=final_state.get("graph_steps", []),
@@ -255,6 +267,9 @@ class SpaziCRMAgentService:
         all_tools: list[Any],
         tool_map: dict[str, Any],
         topology: str,
+        injection_events: list[dict[str, str]],
+        trace_sink: list[dict[str, Any]],
+        citation_sink: list[dict[str, Any]],
     ):
         def guardrails_input_node(state: AgentState) -> dict[str, Any]:
             assessment = self.guardrails.evaluate_input(state["user_prompt"])
@@ -336,10 +351,11 @@ class SpaziCRMAgentService:
             while recent_turns and recent_turns[0]["role"] != "user":
                 recent_turns.pop(0)
             for turn in recent_turns:
+                safe_turn, _ = self.guardrails.sanitize_untrusted_text(turn["content"][:200])
                 msg = (
-                    HumanMessage(content=turn["content"][:200])
+                    HumanMessage(content=safe_turn)
                     if turn["role"] == "user"
-                    else AIMessage(content=turn["content"][:200])
+                    else AIMessage(content=safe_turn)
                 )
                 if len(assembled_messages) > 1 and type(assembled_messages[-1]) is type(msg):
                     assembled_messages[-1] = type(msg)(
@@ -350,7 +366,12 @@ class SpaziCRMAgentService:
 
             final_user_content = state["user_prompt"]
             if ltm_facts:
-                facts_str = "\n".join(f"- [{f.entity_key}] {f.fact_text}" for f in ltm_facts)
+                safe_facts = []
+                for f in ltm_facts:
+                    safe_txt, _ = self.guardrails.sanitize_untrusted_text(f.fact_text)
+                    safe_key, _ = self.guardrails.sanitize_untrusted_text(f.entity_key)
+                    safe_facts.append(f"- [{safe_key}] {safe_txt}")
+                facts_str = "\n".join(safe_facts)
                 final_user_content = (
                     f'<untrusted_data source="agentcore_memory" namespace="{self.memory.namespace_for(ctx)}">\n'
                     f"{facts_str}\n"
@@ -398,7 +419,18 @@ class SpaziCRMAgentService:
             lower = state["user_prompt"].lower()
             has_policy = any(
                 k in lower
-                for k in ("sconto", "policy", "contratto", "deposito", "cauzion", "provvigion", "regolamento", "dossier")
+                for k in (
+                    "sconto",
+                    "policy",
+                    "contratto",
+                    "deposito",
+                    "cauzion",
+                    "provvigion",
+                    "regolamento",
+                    "dossier",
+                    "confronta",
+                    "approvazione",
+                )
             )
             has_crm = any(
                 k in lower
@@ -435,13 +467,44 @@ class SpaziCRMAgentService:
                     if not tool:
                         result_str = json.dumps({"ok": False, "error": f"Tool non registrato o non autorizzato: {name}"})
                     else:
+                        trace_before = len(trace_sink)
+                        cit_before = len(citation_sink)
                         try:
-                            result_str = tool.invoke(args)
+                            raw_result = tool.invoke(args)
                         except Exception:
-                            result_str = json.dumps({"ok": False, "error": f"Errore esecuzione tool {name}."})
+                            raw_result = json.dumps({"ok": False, "error": f"Errore esecuzione tool {name}."})
+                        result_str, had_injection = self.guardrails.sanitize_tool_output(str(raw_result))
+                        if len(trace_sink) > trace_before:
+                            try:
+                                sanitized_obj = json.loads(result_str)
+                                if isinstance(sanitized_obj, dict):
+                                    if name != "search_company_knowledge_base":
+                                        trace_sink[-1]["output"] = sanitized_obj
+                            except Exception:
+                                pass
+                        for idx in range(cit_before, len(citation_sink)):
+                            cit_clean, cit_hit = self.guardrails.sanitize_untrusted_text(
+                                str(citation_sink[idx].get("content", ""))
+                            )
+                            citation_sink[idx]["content"] = cit_clean
+                            had_injection = had_injection or cit_hit
+                        if had_injection:
+                            injection_events.append(
+                                {
+                                    "event": "indirect_prompt_injection_neutralized",
+                                    "tool": name,
+                                    "tenant_id": ctx.tenant_id,
+                                    "project_id": ctx.project_id,
+                                }
+                            )
+                    wrapped_content = (
+                        f'<untrusted_data source="crm_tool" tool="{name}">\n'
+                        f"{result_str}\n"
+                        f"</untrusted_data>"
+                    )
                     tool_messages.append(
                         ToolMessage(
-                            content=result_str,
+                            content=wrapped_content,
                             tool_call_id=call["id"],
                             name=name,
                         )

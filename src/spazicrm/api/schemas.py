@@ -15,6 +15,15 @@ class EvalRunRequest(BaseModel):
     topology: Literal["single", "multi"] | None = None
 
 
+class ApprovalDecisionRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    comment: str = Field(default="", max_length=300)
+
+
+class SimulateUsageRequest(BaseModel):
+    level: Literal["warning_80", "downgrade_economy", "throttle", "reset_month"]
+
+
 class ProblemDetail(BaseModel):
     type: str
     title: str

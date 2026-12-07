@@ -16,12 +16,18 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from spazicrm.agent.graph import SpaziCRMAgentService
 from spazicrm.agent.state import AgentResponse
-from spazicrm.api.schemas import ChatRequest, EvalRunRequest, ProblemDetail
+from spazicrm.api.schemas import (
+    ApprovalDecisionRequest,
+    ChatRequest,
+    EvalRunRequest,
+    ProblemDetail,
+    SimulateUsageRequest,
+)
 from spazicrm.billing.models import BillingSummary
 from spazicrm.config import Settings, get_settings
-from spazicrm.crm.models import TenantContext, UserRole
+from spazicrm.crm.models import WRITE_ALLOWED_ROLES, TenantContext, UserRole
 from spazicrm.crm.repository import TenantAuthorizationError
-from spazicrm.evals.runner import AgentEvaluationRunner, EvalReport
+from spazicrm.evals.runner import AgentEvaluationRunner, EvalComparisonReport, EvalReport
 
 IDEMPOTENCY_TTL_SECONDS = 300.0
 IDEMPOTENCY_MAX_ENTRIES = 500
@@ -37,6 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     service = SpaziCRMAgentService(cfg)
     evaluator = AgentEvaluationRunner(cfg)
     idempotency_lock = threading.Lock()
+    eval_run_lock = threading.Lock()
     idempotency_cache: OrderedDict[tuple[str, str, str, str, str], tuple[str, AgentResponse, float]] = OrderedDict()
 
     app = FastAPI(
@@ -394,14 +401,107 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "items": [r.model_dump() for r in rows],
         }
 
+    @app.get("/api/v1/approvals")
+    def list_approvals(
+        limit: int = Query(default=50, ge=1, le=100),
+        ctx: TenantContext = Depends(resolve_tenant_context),
+    ) -> dict[str, Any]:
+        require_roles(ctx, set(WRITE_ALLOWED_ROLES))
+        items = service.crm_repo.list_pending_approvals(ctx, limit=limit)
+        return {
+            "tenant_id": ctx.tenant_id,
+            "project_id": ctx.project_id,
+            "count": len(items),
+            "items": [i.model_dump() for i in items],
+        }
+
+    @app.post("/api/v1/approvals/{approval_id}/decision")
+    def decide_approval(
+        approval_id: str,
+        body: ApprovalDecisionRequest,
+        ctx: TenantContext = Depends(resolve_tenant_context),
+    ) -> dict[str, Any]:
+        require_roles(ctx, {"manager", "admin"})
+        result = service.crm_repo.decide_approval(
+            ctx,
+            approval_id=approval_id,
+            decision=body.decision,
+            comment=body.comment,
+        )
+        if not result.get("ok"):
+            status_map = {
+                "FORBIDDEN": 403,
+                "NOT_FOUND": 404,
+                "CONFLICT": 409,
+                "VALIDATION_ERROR": 422,
+            }
+            status_code = status_map.get(str(result.get("error_code", "")), 400)
+            raise HTTPException(
+                status_code=status_code,
+                detail=str(result.get("error", "Errore decisione approvazione.")),
+            )
+        return result
+
+    @app.post("/api/v1/billing/simulate-usage", response_model=BillingSummary)
+    def simulate_billing_usage(
+        body: SimulateUsageRequest,
+        ctx: TenantContext = Depends(resolve_tenant_context),
+    ) -> BillingSummary:
+        if cfg.app_mode != "simulated":
+            raise HTTPException(
+                status_code=403,
+                detail="Simulazione FinOps disabilitata fuori dalla modalità simulated.",
+            )
+        require_roles(ctx, {"admin"})
+        return service.billing.simulate_margin_guard_level(
+            tenant_id=ctx.tenant_id,
+            project_id=ctx.project_id,
+            actor_id=ctx.actor_id,
+            level=body.level,
+            allow_simulation=True,
+        )
+
     @app.post("/api/v1/evals/run", response_model=EvalReport)
     def run_evals(
         body: EvalRunRequest | None = None,
         ctx: TenantContext = Depends(resolve_tenant_context),
     ) -> EvalReport:
+        if cfg.app_mode != "simulated":
+            raise HTTPException(
+                status_code=403,
+                detail="Esecuzione suite evaluation online disabilitata fuori dalla modalità simulated.",
+            )
         require_roles(ctx, {"manager", "admin"})
-        topo = body.topology if body else None
-        return evaluator.run(topology_override=topo)
+        if not eval_run_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="Una suite di evaluation è già in esecuzione. Riprova tra qualche secondo.",
+            )
+        try:
+            topo = body.topology if body else None
+            return evaluator.run(topology_override=topo)
+        finally:
+            eval_run_lock.release()
+
+    @app.post("/api/v1/evals/compare", response_model=EvalComparisonReport)
+    def compare_evals(
+        ctx: TenantContext = Depends(resolve_tenant_context),
+    ) -> EvalComparisonReport:
+        if cfg.app_mode != "simulated":
+            raise HTTPException(
+                status_code=403,
+                detail="Confronto A/B evaluation disabilitato fuori dalla modalità simulated.",
+            )
+        require_roles(ctx, {"manager", "admin"})
+        if not eval_run_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="Una suite di evaluation è già in esecuzione. Riprova tra qualche secondo.",
+            )
+        try:
+            return evaluator.compare_topologies()
+        finally:
+            eval_run_lock.release()
 
     @app.get("/api/v1/evals/latest", response_model=EvalReport)
     def latest_evals(

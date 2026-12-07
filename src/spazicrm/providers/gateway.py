@@ -37,6 +37,9 @@ class AgentCoreGatewayClient:
             {"name": "schedule_visit", "domain": "crm", "access": "write"},
             {"name": "update_lead_or_deal", "domain": "crm", "access": "write"},
             {"name": "calculate_financial_estimate", "domain": "crm", "access": "read"},
+            {"name": "compare_properties", "domain": "crm", "access": "read"},
+            {"name": "match_leads_for_property", "domain": "crm", "access": "read"},
+            {"name": "request_deal_approval", "domain": "crm", "access": "write"},
         ]
 
     def invoke_crm_tool(
@@ -178,4 +181,10 @@ class AgentCoreGatewayClient:
             if isinstance(result, FinancialEstimate):
                 return {"ok": True, **result.model_dump()}
             return result
+        if tool_name == "compare_properties":
+            return self.crm_repo.compare_properties(ctx, **args)
+        if tool_name == "match_leads_for_property":
+            return self.crm_repo.match_leads_for_property(ctx, **args)
+        if tool_name == "request_deal_approval":
+            return self.crm_repo.request_deal_approval(ctx, **args)
         return {"ok": False, "error": f"Tool sconosciuto: {tool_name}"}

@@ -122,3 +122,24 @@ class FinancialEstimate(BaseModel):
     security_deposit_months: int | None = None
     annual_total_cost_eur: float | None = None
     estimated_gross_yield_pct: float | None = None
+
+
+class PendingApprovalRecord(BaseModel):
+    id: str
+    tenant_id: str
+    project_id: str
+    requested_by: str
+    action_type: Literal["create_discounted_deal"]
+    property_id: str
+    lead_id: str
+    lead_name: str
+    summary: str
+    reason: str
+    required_role: Literal["manager", "admin"] = "manager"
+    payload: dict[str, object] = Field(default_factory=dict)
+    status: Literal["pending", "approved", "rejected"] = "pending"
+    decided_by: str | None = None
+    decided_at: str | None = None
+    decision_comment: str = ""
+    result: dict[str, object] | None = None
+    created_at: str

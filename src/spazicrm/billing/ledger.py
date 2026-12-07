@@ -7,6 +7,7 @@ import io
 import json
 import math
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -245,8 +246,12 @@ class BillingLedgerService:
             "action_summary": fields["action_summary"],
         }
 
-    def record_usage(self, item: MeteringInput) -> UsageLedgerRecord:
-        plan = self._get_tenant_plan(item.tenant_id)
+    def _insert_usage_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        plan: dict[str, Any],
+        item: MeteringInput,
+    ) -> UsageLedgerRecord:
         tier_rates = MODEL_PRICING_PER_1M_EUR[item.model_tier]
         prem_rates = MODEL_PRICING_PER_1M_EUR["premium"]
 
@@ -277,106 +282,111 @@ class BillingLedgerService:
         timestamp = datetime.now(timezone.utc).isoformat()
         month_start = _current_month_start_iso()
 
+        prev_row = conn.execute(
+            "SELECT integrity_hash FROM usage_ledger WHERE tenant_id = ? ORDER BY id DESC LIMIT 1",
+            (item.tenant_id,),
+        ).fetchone()
+        prev_hash = prev_row["integrity_hash"] if prev_row else "GENESIS"
+
+        if plan["billing_plan"] == "cost_plus":
+            margin_mult = 1.0 + float(plan["cost_plus_margin_pct"]) / 100.0
+            billable = round(total_aws * margin_mult, 6)
+        else:
+            month_credits_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(ai_credits), 0) AS used
+                FROM usage_ledger
+                WHERE tenant_id = ? AND timestamp >= ?
+                """,
+                (item.tenant_id, month_start),
+            ).fetchone()
+            used_before = int(month_credits_row["used"])
+            included = int(plan["included_credits"])
+            overage_for_row = max(0, (used_before + ai_credits) - max(used_before, included))
+            billable = round(overage_for_row * float(plan["credit_overage_eur"]), 6)
+
+        hash_fields = {
+            "timestamp": timestamp,
+            "trace_id": item.trace_id,
+            "tenant_id": item.tenant_id,
+            "project_id": item.project_id,
+            "actor_id": item.actor_id,
+            "model_id": item.model_id,
+            "model_tier": item.model_tier,
+            "input_tokens": item.input_tokens,
+            "cached_input_tokens": item.cached_input_tokens,
+            "output_tokens": item.output_tokens,
+            "tool_calls_count": item.tool_calls_count,
+            "kb_queries": item.kb_queries,
+            "guardrail_text_units": item.guardrail_text_units,
+            "memory_ops": item.memory_ops,
+            "runtime_ms": round(item.runtime_ms, 2),
+            "total_aws_cost_eur": round(total_aws, 6),
+            "ai_credits": ai_credits,
+            "billable_eur": billable,
+            "margin_guard_status": item.margin_guard_status,
+            "action_summary": item.action_summary,
+        }
+        integrity_hash = self._compute_hash(self._hash_payload_from_fields(hash_fields), prev_hash)
+
+        cur = conn.execute(
+            """
+            INSERT INTO usage_ledger (
+                timestamp, trace_id, tenant_id, project_id, actor_id, session_id,
+                model_id, model_tier, input_tokens, cached_input_tokens, output_tokens,
+                tool_calls_count, kb_queries, guardrail_text_units, memory_ops, runtime_ms,
+                llm_cost_eur, kb_cost_eur, guardrail_cost_eur, runtime_cost_eur,
+                gateway_cost_eur, memory_cost_eur, total_aws_cost_eur,
+                routing_and_cache_savings_eur, ai_credits, billable_eur,
+                margin_guard_status, action_summary, prev_hash, integrity_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                timestamp,
+                item.trace_id,
+                item.tenant_id,
+                item.project_id,
+                item.actor_id,
+                item.session_id,
+                item.model_id,
+                item.model_tier,
+                item.input_tokens,
+                item.cached_input_tokens,
+                item.output_tokens,
+                item.tool_calls_count,
+                item.kb_queries,
+                item.guardrail_text_units,
+                item.memory_ops,
+                round(item.runtime_ms, 2),
+                round(llm_cost, 6),
+                round(kb_cost, 6),
+                round(guardrail_cost, 6),
+                round(runtime_cost, 6),
+                round(gateway_cost, 6),
+                round(memory_cost, 6),
+                round(total_aws, 6),
+                round(savings_eur, 6),
+                ai_credits,
+                billable,
+                item.margin_guard_status,
+                item.action_summary,
+                prev_hash,
+                integrity_hash,
+            ),
+        )
+        row = conn.execute("SELECT * FROM usage_ledger WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return UsageLedgerRecord(**dict(row))
+
+    def record_usage(self, item: MeteringInput) -> UsageLedgerRecord:
+        plan = self._get_tenant_plan(item.tenant_id)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            prev_row = conn.execute(
-                "SELECT integrity_hash FROM usage_ledger WHERE tenant_id = ? ORDER BY id DESC LIMIT 1",
-                (item.tenant_id,),
-            ).fetchone()
-            prev_hash = prev_row["integrity_hash"] if prev_row else "GENESIS"
-
-            if plan["billing_plan"] == "cost_plus":
-                margin_mult = 1.0 + float(plan["cost_plus_margin_pct"]) / 100.0
-                billable = round(total_aws * margin_mult, 6)
-            else:
-                month_credits_row = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(ai_credits), 0) AS used
-                    FROM usage_ledger
-                    WHERE tenant_id = ? AND timestamp >= ?
-                    """,
-                    (item.tenant_id, month_start),
-                ).fetchone()
-                used_before = int(month_credits_row["used"])
-                included = int(plan["included_credits"])
-                overage_for_row = max(0, (used_before + ai_credits) - max(used_before, included))
-                billable = round(overage_for_row * float(plan["credit_overage_eur"]), 6)
-
-            hash_fields = {
-                "timestamp": timestamp,
-                "trace_id": item.trace_id,
-                "tenant_id": item.tenant_id,
-                "project_id": item.project_id,
-                "actor_id": item.actor_id,
-                "model_id": item.model_id,
-                "model_tier": item.model_tier,
-                "input_tokens": item.input_tokens,
-                "cached_input_tokens": item.cached_input_tokens,
-                "output_tokens": item.output_tokens,
-                "tool_calls_count": item.tool_calls_count,
-                "kb_queries": item.kb_queries,
-                "guardrail_text_units": item.guardrail_text_units,
-                "memory_ops": item.memory_ops,
-                "runtime_ms": round(item.runtime_ms, 2),
-                "total_aws_cost_eur": round(total_aws, 6),
-                "ai_credits": ai_credits,
-                "billable_eur": billable,
-                "margin_guard_status": item.margin_guard_status,
-                "action_summary": item.action_summary,
-            }
-            integrity_hash = self._compute_hash(self._hash_payload_from_fields(hash_fields), prev_hash)
-
-            cur = conn.execute(
-                """
-                INSERT INTO usage_ledger (
-                    timestamp, trace_id, tenant_id, project_id, actor_id, session_id,
-                    model_id, model_tier, input_tokens, cached_input_tokens, output_tokens,
-                    tool_calls_count, kb_queries, guardrail_text_units, memory_ops, runtime_ms,
-                    llm_cost_eur, kb_cost_eur, guardrail_cost_eur, runtime_cost_eur,
-                    gateway_cost_eur, memory_cost_eur, total_aws_cost_eur,
-                    routing_and_cache_savings_eur, ai_credits, billable_eur,
-                    margin_guard_status, action_summary, prev_hash, integrity_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    timestamp,
-                    item.trace_id,
-                    item.tenant_id,
-                    item.project_id,
-                    item.actor_id,
-                    item.session_id,
-                    item.model_id,
-                    item.model_tier,
-                    item.input_tokens,
-                    item.cached_input_tokens,
-                    item.output_tokens,
-                    item.tool_calls_count,
-                    item.kb_queries,
-                    item.guardrail_text_units,
-                    item.memory_ops,
-                    round(item.runtime_ms, 2),
-                    round(llm_cost, 6),
-                    round(kb_cost, 6),
-                    round(guardrail_cost, 6),
-                    round(runtime_cost, 6),
-                    round(gateway_cost, 6),
-                    round(memory_cost, 6),
-                    round(total_aws, 6),
-                    round(savings_eur, 6),
-                    ai_credits,
-                    billable,
-                    item.margin_guard_status,
-                    item.action_summary,
-                    prev_hash,
-                    integrity_hash,
-                ),
-            )
+            record = self._insert_usage_on_conn(conn, plan, item)
             conn.commit()
-            row = conn.execute("SELECT * FROM usage_ledger WHERE id = ?", (cur.lastrowid,)).fetchone()
         finally:
             conn.close()
-        return UsageLedgerRecord(**dict(row))
+        return record
 
     def verify_chain_integrity(self, tenant_id: str) -> bool:
         with self._connect() as conn:
@@ -543,3 +553,78 @@ class BillingLedgerService:
             by_actor=list(actor_agg.values()),
             chain_integrity_valid=self.verify_chain_integrity(tenant_id),
         )
+
+    def simulate_margin_guard_level(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        actor_id: str,
+        level: str,
+        allow_simulation: bool = False,
+    ) -> BillingSummary:
+        if not allow_simulation:
+            raise PermissionError("Simulazione FinOps consentita solo in modalità simulated.")
+        plan = self._get_tenant_plan(tenant_id)
+        monthly_fee = float(plan["monthly_fee_eur"])
+        aws_budget_cap = round(max(15.0, monthly_fee * 0.30), 2)
+        month_start = _current_month_start_iso()
+
+        if level != "reset_month" and level not in ("warning_80", "downgrade_economy", "throttle"):
+            raise ValueError(f"Livello simulazione non valido: '{level}'.")
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if level == "reset_month":
+                conn.execute(
+                    "DELETE FROM usage_ledger WHERE tenant_id = ? AND timestamp >= ?",
+                    (tenant_id, month_start),
+                )
+                conn.commit()
+            else:
+                target_ratio = {
+                    "warning_80": 0.85,
+                    "downgrade_economy": 1.15,
+                    "throttle": 1.60,
+                }[level]
+                spent_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(total_aws_cost_eur), 0.0) AS spent
+                    FROM usage_ledger
+                    WHERE tenant_id = ? AND timestamp >= ?
+                    """,
+                    (tenant_id, month_start),
+                ).fetchone()
+                current_spent = float(spent_row["spent"])
+                target_eur = aws_budget_cap * target_ratio
+                if current_spent >= target_eur:
+                    conn.execute(
+                        "DELETE FROM usage_ledger WHERE tenant_id = ? AND timestamp >= ?",
+                        (tenant_id, month_start),
+                    )
+                    current_spent = 0.0
+
+                delta_eur = max(0.05, target_eur - current_spent)
+                output_tokens = max(1000, int((delta_eur / 14.0) * 1_000_000))
+                self._insert_usage_on_conn(
+                    conn,
+                    plan,
+                    MeteringInput(
+                        trace_id=f"trc_sim_{level}_{uuid.uuid4().hex[:8]}",
+                        tenant_id=tenant_id,
+                        project_id=project_id,
+                        actor_id=actor_id,
+                        session_id="finops-simulator",
+                        model_id="eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
+                        model_tier="premium",
+                        input_tokens=1000,
+                        cached_input_tokens=0,
+                        output_tokens=output_tokens,
+                        action_summary=f"finops_simulation:{level}",
+                    ),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+        return self.get_summary(tenant_id=tenant_id, project_id=project_id)

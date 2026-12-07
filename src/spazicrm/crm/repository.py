@@ -7,7 +7,7 @@ import sqlite3
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from spazicrm.crm.database import init_and_seed_db
 from spazicrm.crm.models import (
@@ -15,6 +15,7 @@ from spazicrm.crm.models import (
     DealRecord,
     FinancialEstimate,
     LeadRecord,
+    PendingApprovalRecord,
     PropertyDetailBundle,
     PropertyRecord,
     TenantContext,
@@ -666,3 +667,580 @@ class CRMRepository:
             agency_commission_note=commission_note,
             estimated_gross_yield_pct=gross_yield,
         )
+
+    def compare_properties(
+        self,
+        ctx: TenantContext,
+        *,
+        property_ids: list[str],
+        lead_identifier: str | None = None,
+    ) -> dict[str, Any]:
+        self.validate_tenant_project(ctx)
+        rows: list[dict[str, Any]] = []
+        unavailable: list[str] = []
+
+        lead_budget: float | None = None
+        lead_name: str | None = None
+        if lead_identifier and ctx.role != "client_readonly":
+            lead, _ = self._resolve_unique_lead(ctx, lead_identifier)
+            if lead:
+                lead_budget = lead.max_budget_eur
+                lead_name = lead.name
+
+        for pid in list(dict.fromkeys(p.strip().upper() for p in property_ids if p.strip()))[:6]:
+            bundle = self.get_property_details(ctx, pid)
+            if not bundle:
+                unavailable.append(pid)
+                continue
+            prop = bundle.property
+            annual_total = (
+                round((prop.price_eur + prop.condo_fees_monthly_eur) * 12.0, 2)
+                if prop.contract_type == "affitto"
+                else prop.price_eur
+            )
+            price_per_sqm = round(prop.price_eur / prop.sqm, 2) if prop.sqm > 0 else 0.0
+            latest_feedback = bundle.visits[0].feedback if bundle.visits else ""
+            rows.append(
+                {
+                    "id": prop.id,
+                    "title": prop.title,
+                    "zone": prop.zone,
+                    "city": prop.city,
+                    "contract_type": prop.contract_type,
+                    "sqm": prop.sqm,
+                    "price_eur": prop.price_eur,
+                    "condo_fees_monthly_eur": prop.condo_fees_monthly_eur,
+                    "annual_total_cost_eur": annual_total,
+                    "price_per_sqm_eur": price_per_sqm,
+                    "energy_class": prop.energy_class,
+                    "parking_spots": prop.parking_spots,
+                    "near_metro": prop.near_metro,
+                    "status": prop.status,
+                    "visits_count": len(bundle.visits),
+                    "latest_visit_feedback": latest_feedback,
+                    "within_lead_budget": (
+                        prop.price_eur <= lead_budget if lead_budget is not None else None
+                    ),
+                }
+            )
+
+        return {
+            "ok": True,
+            "tenant_id": ctx.tenant_id,
+            "project_id": ctx.project_id,
+            "lead_name": lead_name,
+            "compared": rows,
+            "unavailable_ids": unavailable,
+        }
+
+    def match_leads_for_property(
+        self,
+        ctx: TenantContext,
+        *,
+        property_id: str,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        self.validate_tenant_project(ctx)
+        if ctx.role == "client_readonly":
+            raise TenantAuthorizationError(
+                "Accesso negato: il ruolo client_readonly non può consultare i lead."
+            )
+        bundle = self.get_property_details(ctx, property_id)
+        if not bundle:
+            return {
+                "ok": False,
+                "found": False,
+                "error": f"Immobile '{property_id}' non trovato nel progetto autorizzato ({ctx.project_id}).",
+            }
+        prop = bundle.property
+        leads = self.search_leads(ctx)
+        prop_haystack = " ".join(prop.features + [prop.title, prop.notes, prop.zone]).lower()
+
+        scored_matches: list[dict[str, Any]] = []
+        for lead in leads:
+            if lead.status == "chiuso":
+                continue
+            score = 0
+            reasons: list[str] = []
+            gaps: list[str] = []
+
+            if lead.desired_property_type == prop.property_type:
+                score += 25
+                reasons.append(f"tipologia {prop.property_type}")
+            else:
+                gaps.append(f"cerca {lead.desired_property_type}")
+
+            if lead.desired_contract_type == prop.contract_type:
+                score += 15
+                reasons.append(f"contratto {prop.contract_type}")
+            else:
+                gaps.append(f"cerca {lead.desired_contract_type}")
+
+            if lead.preferred_city.lower() == prop.city.lower():
+                score += 15
+                reasons.append(f"città {prop.city}")
+            else:
+                gaps.append(f"preferisce {lead.preferred_city}")
+
+            if any(z.lower() == prop.zone.lower() for z in lead.preferred_zones):
+                score += 15
+                reasons.append(f"zona target {prop.zone}")
+
+            if (lead.min_sqm == 0 or prop.sqm >= lead.min_sqm) and (
+                lead.max_sqm == 0 or prop.sqm <= lead.max_sqm
+            ):
+                score += 15
+                reasons.append(f"metratura {prop.sqm} mq in target")
+            else:
+                gaps.append(f"target {lead.min_sqm}-{lead.max_sqm} mq")
+
+            if prop.price_eur <= lead.max_budget_eur:
+                score += 15
+                reasons.append(f"entro budget ({lead.max_budget_eur:,.0f} €)")
+            else:
+                gaps.append(f"budget max {lead.max_budget_eur:,.0f} €")
+
+            matched_features = [f for f in lead.must_have_features if f.lower() in prop_haystack or (f.lower() == "vicino metro" and prop.near_metro)]
+            if matched_features:
+                reasons.append(f"dotazioni: {', '.join(matched_features)}")
+
+            if score >= 55:
+                scored_matches.append(
+                    {
+                        "lead_id": lead.id,
+                        "lead_name": lead.name,
+                        "lead_status": lead.status,
+                        "match_score": min(100, score),
+                        "reasons": reasons,
+                        "gaps": gaps,
+                    }
+                )
+
+        scored_matches.sort(key=lambda m: m["match_score"], reverse=True)
+        bounded_limit = max(1, min(limit, 25))
+        return {
+            "ok": True,
+            "found": True,
+            "tenant_id": ctx.tenant_id,
+            "project_id": ctx.project_id,
+            "property": {
+                "id": prop.id,
+                "title": prop.title,
+                "city": prop.city,
+                "zone": prop.zone,
+                "sqm": prop.sqm,
+                "price_eur": prop.price_eur,
+                "contract_type": prop.contract_type,
+            },
+            "matches": scored_matches[:bounded_limit],
+        }
+
+    def request_deal_approval(
+        self,
+        ctx: TenantContext,
+        *,
+        property_id: str,
+        lead_identifier: str,
+        discount_pct: float,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        if ctx.role not in WRITE_ALLOWED_ROLES:
+            return {"ok": False, "error": f"Permesso negato: il ruolo '{ctx.role}' non può proporre offerte."}
+
+        if not (0.0 <= discount_pct <= 50.0):
+            return {"ok": False, "error": "Sconto richiesto fuori intervallo consentito (0% - 50%)."}
+
+        est = self.calculate_financial_estimate(ctx, property_id=property_id, discount_pct=discount_pct)
+        if not isinstance(est, FinancialEstimate):
+            return est
+
+        lead, lead_err = self._resolve_unique_lead(ctx, lead_identifier)
+        if lead_err or not lead:
+            return {"ok": False, "error": lead_err}
+        if lead.status == "chiuso":
+            return {"ok": False, "error": f"Impossibile proporre offerta: il lead '{lead.id}' è già chiuso."}
+
+        bundle = self.get_property_details(ctx, est.property_id)
+        if not bundle or bundle.property.status not in ("disponibile", "in_trattativa"):
+            return {
+                "ok": False,
+                "error": f"Immobile '{est.property_id}' non disponibile per nuove proposte.",
+            }
+
+        if not est.requires_manager_approval:
+            direct = self.update_lead_or_deal(
+                ctx,
+                lead_identifier=lead.id,
+                new_status="offerta",
+                append_note=notes or f"Proposta entro soglia autonomia ({discount_pct}%)",
+                create_deal_property_id=est.property_id,
+                offer_amount_eur=est.discounted_amount_eur,
+                requested_discount_pct=discount_pct,
+            )
+            return {
+                "ok": direct.get("ok", False),
+                "requires_approval": False,
+                "direct_result": direct,
+            }
+
+        required_role: Literal["manager", "admin"] = (
+            "admin"
+            if (
+                (bundle.property.contract_type == "affitto" and est.discount_pct > 10.0)
+                or (bundle.property.contract_type == "vendita" and est.discount_pct > 7.0)
+            )
+            else "manager"
+        )
+        approval_id = f"APR-{uuid.uuid4().hex[:8].upper()}"
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        payload = {
+            "property_id": est.property_id,
+            "lead_id": lead.id,
+            "lead_name": lead.name,
+            "base_amount_eur": est.base_amount_eur,
+            "discount_pct": est.discount_pct,
+            "offer_amount_eur": est.discounted_amount_eur,
+            "security_deposit_eur": est.security_deposit_eur,
+            "agency_commission_eur": est.agency_commission_eur,
+            "notes": notes[:300],
+        }
+        summary = (
+            f"Proposta su {est.property_id} per {lead.name}: "
+            f"{est.discounted_amount_eur:,.2f} € (sconto {est.discount_pct}% su {est.base_amount_eur:,.2f} €)"
+        )
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            prop_row = conn.execute(
+                "SELECT status FROM properties WHERE id = ? AND tenant_id = ? AND project_id = ?",
+                (est.property_id, ctx.tenant_id, ctx.project_id),
+            ).fetchone()
+            if not prop_row or prop_row["status"] not in ("disponibile", "in_trattativa"):
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "error": f"Immobile '{est.property_id}' non disponibile per nuove proposte.",
+                }
+            accepted_deal = conn.execute(
+                "SELECT id FROM deals WHERE property_id = ? AND tenant_id = ? AND project_id = ? AND status = 'accettata' LIMIT 1",
+                (est.property_id, ctx.tenant_id, ctx.project_id),
+            ).fetchone()
+            if accepted_deal:
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "error": f"Esiste già una proposta accettata ({accepted_deal['id']}) per l'immobile '{est.property_id}'.",
+                }
+            existing_pending = conn.execute(
+                """
+                SELECT id FROM pending_approvals
+                WHERE tenant_id = ? AND project_id = ? AND property_id = ? AND lead_id = ? AND status = 'pending'
+                LIMIT 1
+                """,
+                (ctx.tenant_id, ctx.project_id, est.property_id, lead.id),
+            ).fetchone()
+            if existing_pending:
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "error": f"Esiste già una richiesta pendente ({existing_pending['id']}) per '{est.property_id}' e '{lead.id}'.",
+                }
+            conn.execute(
+                """
+                INSERT INTO pending_approvals (
+                    id, tenant_id, project_id, requested_by, action_type,
+                    property_id, lead_id, lead_name, summary, reason,
+                    required_role, payload_json, status, created_at
+                ) VALUES (?, ?, ?, ?, 'create_discounted_deal', ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    approval_id,
+                    ctx.tenant_id,
+                    ctx.project_id,
+                    ctx.actor_id,
+                    est.property_id,
+                    lead.id,
+                    lead.name,
+                    summary,
+                    est.approval_rule,
+                    required_role,
+                    json.dumps(payload, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        record = PendingApprovalRecord(
+            id=approval_id,
+            tenant_id=ctx.tenant_id,
+            project_id=ctx.project_id,
+            requested_by=ctx.actor_id,
+            action_type="create_discounted_deal",
+            property_id=est.property_id,
+            lead_id=lead.id,
+            lead_name=lead.name,
+            summary=summary,
+            reason=est.approval_rule,
+            required_role=required_role,
+            payload=payload,
+            status="pending",
+            created_at=now_iso,
+        )
+        return {
+            "ok": True,
+            "requires_approval": True,
+            "approval": record.model_dump(),
+        }
+
+    def list_pending_approvals(
+        self,
+        ctx: TenantContext,
+        *,
+        limit: int = 50,
+    ) -> list[PendingApprovalRecord]:
+        self.validate_tenant_project(ctx)
+        if ctx.role not in WRITE_ALLOWED_ROLES:
+            raise TenantAuthorizationError(
+                f"Accesso negato: il ruolo '{ctx.role}' non può consultare le richieste di approvazione."
+            )
+        bounded_limit = max(1, min(limit, 100))
+        with self._connect() as conn:
+            if ctx.role == "consultant":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pending_approvals
+                    WHERE tenant_id = ? AND project_id = ? AND requested_by = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (ctx.tenant_id, ctx.project_id, ctx.actor_id, bounded_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM pending_approvals
+                    WHERE tenant_id = ? AND project_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (ctx.tenant_id, ctx.project_id, bounded_limit),
+                ).fetchall()
+        return [
+            PendingApprovalRecord(
+                id=r["id"],
+                tenant_id=r["tenant_id"],
+                project_id=r["project_id"],
+                requested_by=r["requested_by"],
+                action_type=r["action_type"],
+                property_id=r["property_id"],
+                lead_id=r["lead_id"],
+                lead_name=r["lead_name"],
+                summary=r["summary"],
+                reason=r["reason"],
+                required_role=r["required_role"],
+                payload=json.loads(r["payload_json"]),
+                status=r["status"],
+                decided_by=r["decided_by"],
+                decided_at=r["decided_at"],
+                decision_comment=r["decision_comment"],
+                result=json.loads(r["result_json"]) if r["result_json"] else None,
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def decide_approval(
+        self,
+        ctx: TenantContext,
+        *,
+        approval_id: str,
+        decision: str,
+        comment: str = "",
+    ) -> dict[str, Any]:
+        self.validate_tenant_project(ctx)
+        if ctx.role not in {"manager", "admin"}:
+            return {
+                "ok": False,
+                "error_code": "FORBIDDEN",
+                "error": f"Permesso negato: solo 'manager' o 'admin' possono approvare o rifiutare (ruolo attuale: '{ctx.role}').",
+            }
+        if decision not in {"approve", "reject"}:
+            return {
+                "ok": False,
+                "error_code": "VALIDATION_ERROR",
+                "error": "Decisione non valida: usa 'approve' o 'reject'.",
+            }
+
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT * FROM pending_approvals
+                WHERE UPPER(id) = UPPER(?) AND tenant_id = ? AND project_id = ?
+                """,
+                (approval_id, ctx.tenant_id, ctx.project_id),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "error_code": "NOT_FOUND",
+                    "error": f"Richiesta di approvazione '{approval_id}' non trovata nel progetto autorizzato.",
+                }
+            if row["status"] != "pending":
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "error_code": "CONFLICT",
+                    "error": f"La richiesta '{row['id']}' è già stata elaborata (stato: {row['status']}).",
+                }
+            if row["required_role"] == "admin" and ctx.role != "admin":
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "error_code": "FORBIDDEN",
+                    "error": f"Permesso negato: la richiesta '{row['id']}' richiede approvazione con ruolo 'admin'.",
+                }
+            if decision == "approve" and row["requested_by"] == ctx.actor_id:
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "error_code": "FORBIDDEN",
+                    "error": "Segregation of Duties: chi ha creato la richiesta non può auto-approvarla.",
+                }
+
+            payload = json.loads(row["payload_json"])
+            result_data: dict[str, Any] = {}
+            new_status = "approved" if decision == "approve" else "rejected"
+
+            if decision == "approve":
+                prop_row = conn.execute(
+                    "SELECT status FROM properties WHERE id = ? AND tenant_id = ? AND project_id = ?",
+                    (payload["property_id"], ctx.tenant_id, ctx.project_id),
+                ).fetchone()
+                if not prop_row or prop_row["status"] not in ("disponibile", "in_trattativa"):
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "error_code": "CONFLICT",
+                        "error": f"Immobile '{payload['property_id']}' non più disponibile per approvazione.",
+                    }
+                lead_row = conn.execute(
+                    "SELECT status FROM leads WHERE id = ? AND tenant_id = ? AND project_id = ?",
+                    (payload["lead_id"], ctx.tenant_id, ctx.project_id),
+                ).fetchone()
+                if not lead_row or lead_row["status"] == "chiuso":
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "error_code": "CONFLICT",
+                        "error": f"Lead '{payload['lead_id']}' non più attivo per approvazione.",
+                    }
+                existing_accepted = conn.execute(
+                    "SELECT id FROM deals WHERE property_id = ? AND tenant_id = ? AND project_id = ? AND status = 'accettata' LIMIT 1",
+                    (payload["property_id"], ctx.tenant_id, ctx.project_id),
+                ).fetchone()
+                if existing_accepted:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "error_code": "CONFLICT",
+                        "error": f"Esiste già un deal accettato ({existing_accepted['id']}) per l'immobile '{payload['property_id']}'.",
+                    }
+
+                deal_id = f"DEAL-{uuid.uuid4().hex[:8].upper()}"
+                conn.execute(
+                    """
+                    INSERT INTO deals (
+                        id, tenant_id, project_id, property_id, lead_id,
+                        offer_amount_eur, requested_discount_pct, status, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'accettata', ?, ?)
+                    """,
+                    (
+                        deal_id,
+                        ctx.tenant_id,
+                        ctx.project_id,
+                        payload["property_id"],
+                        payload["lead_id"],
+                        float(payload["offer_amount_eur"]),
+                        float(payload["discount_pct"]),
+                        f"Approvata da {ctx.actor_id} ({row['id']}): {comment[:200]}".strip(),
+                        now_iso,
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE leads SET status = 'offerta'
+                    WHERE id = ? AND tenant_id = ? AND project_id = ?
+                    """,
+                    (payload["lead_id"], ctx.tenant_id, ctx.project_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE properties SET status = 'in_trattativa'
+                    WHERE id = ? AND tenant_id = ? AND project_id = ? AND status = 'disponibile'
+                    """,
+                    (payload["property_id"], ctx.tenant_id, ctx.project_id),
+                )
+                result_data = {
+                    "deal_id": deal_id,
+                    "property_id": payload["property_id"],
+                    "lead_id": payload["lead_id"],
+                    "offer_amount_eur": payload["offer_amount_eur"],
+                    "discount_pct": payload["discount_pct"],
+                    "deal_status": "accettata",
+                }
+
+            conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = ?, decided_by = ?, decided_at = ?, decision_comment = ?, result_json = ?
+                WHERE id = ? AND tenant_id = ? AND project_id = ?
+                """,
+                (
+                    new_status,
+                    ctx.actor_id,
+                    now_iso,
+                    comment[:300],
+                    json.dumps(result_data, ensure_ascii=False),
+                    row["id"],
+                    ctx.tenant_id,
+                    ctx.project_id,
+                ),
+            )
+            conn.commit()
+            updated_row = conn.execute(
+                "SELECT * FROM pending_approvals WHERE id = ? AND tenant_id = ? AND project_id = ?",
+                (row["id"], ctx.tenant_id, ctx.project_id),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        return {
+            "ok": True,
+            "approval": PendingApprovalRecord(
+                id=updated_row["id"],
+                tenant_id=updated_row["tenant_id"],
+                project_id=updated_row["project_id"],
+                requested_by=updated_row["requested_by"],
+                action_type=updated_row["action_type"],
+                property_id=updated_row["property_id"],
+                lead_id=updated_row["lead_id"],
+                lead_name=updated_row["lead_name"],
+                summary=updated_row["summary"],
+                reason=updated_row["reason"],
+                required_role=updated_row["required_role"],
+                payload=json.loads(updated_row["payload_json"]),
+                status=updated_row["status"],
+                decided_by=updated_row["decided_by"],
+                decided_at=updated_row["decided_at"],
+                decision_comment=updated_row["decision_comment"],
+                result=json.loads(updated_row["result_json"]) if updated_row["result_json"] else None,
+                created_at=updated_row["created_at"],
+            ).model_dump(),
+        }

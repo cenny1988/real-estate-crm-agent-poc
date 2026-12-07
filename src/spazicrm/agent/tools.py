@@ -91,12 +91,27 @@ def build_crm_tools(
             },
         )
 
+    @tool
+    def compare_properties(
+        property_ids: list[str],
+        lead_identifier: str | None = None,
+    ) -> str:
+        """Confronta più immobili del progetto autorizzato su costi annui, mq, posti auto, metro e visite."""
+        return _run_crm(
+            "compare_properties",
+            {"property_ids": property_ids, "lead_identifier": lead_identifier},
+        )
+
+    @tool
+    def match_leads_for_property(property_id: str) -> str:
+        """Individua i lead del progetto autorizzato più compatibili con uno specifico immobile (reverse matching)."""
+        return _run_crm("match_leads_for_property", {"property_id": property_id})
+
     tools: list[BaseTool] = [
         search_properties,
         get_property_details,
-        search_leads,
-        get_lead_profile,
         calculate_financial_estimate,
+        compare_properties,
     ]
 
     if ctx.role in WRITE_ALLOWED_ROLES:
@@ -142,7 +157,34 @@ def build_crm_tools(
                 },
             )
 
-        tools.extend([schedule_visit, update_lead_or_deal])
+        @tool
+        def request_deal_approval(
+            property_id: str,
+            lead_identifier: str,
+            discount_pct: float,
+            notes: str = "",
+        ) -> str:
+            """Prepara una proposta di offerta e crea una richiesta HITL in approvazione manager se supera la soglia sconto."""
+            return _run_crm(
+                "request_deal_approval",
+                {
+                    "property_id": property_id,
+                    "lead_identifier": lead_identifier,
+                    "discount_pct": discount_pct,
+                    "notes": notes,
+                },
+            )
+
+        tools.extend(
+            [
+                search_leads,
+                get_lead_profile,
+                match_leads_for_property,
+                schedule_visit,
+                update_lead_or_deal,
+                request_deal_approval,
+            ]
+        )
 
     return tools
 

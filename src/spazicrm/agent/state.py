@@ -53,6 +53,7 @@ class AgentResponse(BaseModel):
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     memory_events: list[dict[str, Any]] = Field(default_factory=list)
     guardrails: dict[str, Any] = Field(default_factory=dict)
+    pending_approval: dict[str, Any] | None = None
     margin_guard: MarginGuardDecision | None = None
     usage_billing: UsageLedgerRecord | None = None
     graph_steps: list[str] = Field(default_factory=list)

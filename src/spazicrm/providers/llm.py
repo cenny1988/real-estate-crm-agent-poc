@@ -161,6 +161,14 @@ class SimulatedBedrockConverseModel(BaseChatModel):
             if self._has_tool(name):
                 calls.append({"id": f"call_{uuid.uuid4().hex[:8]}", "name": name, "args": args})
 
+        is_hitl_proposal = any(
+            k in lower
+            for k in ("prepara una proposta", "invia in approvazione", "inviala in approvazione", "richiedi approvazione", "proposta di affitto", "proposta di vendita")
+        )
+        is_compare = any(k in lower for k in ("confronta", "compara", "mettili a confronto")) and len(prop_ids) >= 2
+        is_reverse_match = any(
+            k in lower for k in ("quali lead", "ricontattare", "matching proattivo", "clienti compatibili", "lead compatibili")
+        ) and bool(prop_ids)
         is_booking = any(k in lower for k in ("prenota", "fissa una visita", "fissa visita", "schedula"))
         is_status_update = any(
             k in lower
@@ -183,6 +191,35 @@ class SimulatedBedrockConverseModel(BaseChatModel):
             )
         )
         is_new_space_memory = any(k in lower for k in ("nuovo spazio", "nuovi spazi", "è entrato", "e entrato", "novità"))
+
+        if is_hitl_proposal and prop_ids:
+            lead_name = self._detect_lead_name(prompt) or (lead_ids[0] if lead_ids else "TechNova")
+            discount_match = re.search(r"(\d+(?:[.,]\d+)?)\s*%", lower)
+            discount_pct = float(discount_match.group(1).replace(",", ".")) if discount_match else 8.0
+            add_call(
+                "request_deal_approval",
+                {
+                    "property_id": prop_ids[0],
+                    "lead_identifier": lead_name,
+                    "discount_pct": discount_pct,
+                    "notes": f"Proposta generata via SpaziCRM AI su richiesta utente ({discount_pct}%).",
+                },
+            )
+            add_call("search_company_knowledge_base", {"query": "soglie sconto approvazione direttore commerciale", "top_k": 2})
+            return calls
+
+        if is_compare:
+            lead_name = self._detect_lead_name(prompt)
+            add_call(
+                "compare_properties",
+                {"property_ids": prop_ids, "lead_identifier": lead_name},
+            )
+            add_call("search_company_knowledge_base", {"query": "regolamento spazi posti auto", "top_k": 2})
+            return calls
+
+        if is_reverse_match:
+            add_call("match_leads_for_property", {"property_id": prop_ids[0]})
+            return calls
 
         if is_booking or is_status_update:
             lead_name = self._detect_lead_name(prompt)
@@ -264,6 +301,20 @@ class SimulatedBedrockConverseModel(BaseChatModel):
             add_call("search_company_knowledge_base", {"query": prompt, "top_k": 2})
         return calls
 
+    @staticmethod
+    def _parse_tool_message_json(raw: str) -> dict[str, Any]:
+        text = raw.strip()
+        unwrap_match = re.search(
+            r"<untrusted_data[^>]*>\s*([\s\S]*?)\s*</untrusted_data>",
+            text,
+        )
+        payload_text = unwrap_match.group(1) if unwrap_match else text
+        try:
+            parsed = json.loads(payload_text)
+            return parsed if isinstance(parsed, dict) else {"raw": parsed}
+        except Exception:
+            return {"raw": payload_text}
+
     def _plan_followup_tool_calls(
         self,
         prompt: str,
@@ -279,10 +330,7 @@ class SimulatedBedrockConverseModel(BaseChatModel):
         calls: list[dict[str, Any]] = []
         for tm in tool_messages:
             if tm.name == "search_properties":
-                try:
-                    data = json.loads(str(tm.content))
-                except Exception:
-                    continue
+                data = self._parse_tool_message_json(str(tm.content))
                 for prop in data.get("properties", [])[:3]:
                     if self._has_tool("get_property_details"):
                         calls.append(
@@ -368,11 +416,91 @@ class SimulatedBedrockConverseModel(BaseChatModel):
         sections: list[str] = []
         parsed_by_name: dict[str, list[dict[str, Any]]] = {}
         for tm in tool_messages:
-            try:
-                parsed = json.loads(str(tm.content))
-            except Exception:
-                parsed = {"raw": str(tm.content)}
+            parsed = self._parse_tool_message_json(str(tm.content))
             parsed_by_name.setdefault(tm.name or "tool", []).append(parsed)
+
+        if "request_deal_approval" in parsed_by_name:
+            for req in parsed_by_name["request_deal_approval"]:
+                if not req.get("ok"):
+                    sections.append(f"**Proposta non eseguita:** {req.get('error')}")
+                elif req.get("requires_approval"):
+                    ap = req["approval"]
+                    p = ap["payload"]
+                    deposit = p.get("security_deposit_eur")
+                    deposit_line = (
+                        f"Deposito stimato: **{float(deposit):,.2f} €** | "
+                        if deposit is not None
+                        else ""
+                    )
+                    commission = float(p.get("agency_commission_eur") or 0)
+                    sections.append(
+                        f"**Azione in attesa di approvazione Human-in-the-Loop (`{ap['id']}`):**\n"
+                        f"- {ap['summary']}\n"
+                        f"- Motivo policy: {ap['reason']}\n"
+                        f"- Ruolo richiesto: **`{ap['required_role']}`** (stato attuale: `pending`)\n"
+                        f"- {deposit_line}Provvigione: **{commission:,.2f} €**\n\n"
+                        "Conferma o rifiuta direttamente dalla card HITL nella console oppure tramite `POST /api/v1/approvals/{id}/decision`."
+                    )
+                else:
+                    sections.append("**Proposta registrata direttamente nel CRM** (entro soglia autonomia consulente).")
+
+        if "compare_properties" in parsed_by_name:
+            for cmp_res in parsed_by_name["compare_properties"]:
+                compared = cmp_res.get("compared", [])
+                unavail = cmp_res.get("unavailable_ids", [])
+                if compared:
+                    header = f"**Tabella comparativa immobili** (progetto `{cmp_res.get('project_id')}`"
+                    if cmp_res.get("lead_name"):
+                        header += f", profilo cliente: **{cmp_res['lead_name']}**"
+                    header += "):"
+                    lines = [
+                        header,
+                        "",
+                        "| ID | Zona | Mq | Canone/Prezzo | €/mq | Spese/mese | Costo Annuo Tot. | Classe En. | Posti Auto | Metro | Visite |",
+                        "|---|---|---:|---:|---:|---:|---:|---|---:|---|---:|",
+                    ]
+                    for r in compared:
+                        metro_txt = "Sì" if r["near_metro"] else "No"
+                        lines.append(
+                            f"| `{r['id']}` | {r['zone']} | {r['sqm']} | {r['price_eur']:,.0f} € | "
+                            f"{r['price_per_sqm_eur']:,.2f} € | {r['condo_fees_monthly_eur']:,.0f} € | "
+                            f"{r['annual_total_cost_eur']:,.0f} € | {r['energy_class']} | "
+                            f"{r['parking_spots']} | {metro_txt} | {r['visits_count']} |"
+                        )
+                    feedbacks = [
+                        f"- **`{r['id']}`**: {r['latest_visit_feedback']}"
+                        for r in compared
+                        if r.get("latest_visit_feedback")
+                    ]
+                    if feedbacks:
+                        lines.append("\n**Note dalle visite precedenti:**\n" + "\n".join(feedbacks))
+                    sections.append("\n".join(lines))
+                if unavail:
+                    sections.append(
+                        f"**Immobili non trovati nel progetto autorizzato:** {', '.join(unavail)}."
+                    )
+
+        if "match_leads_for_property" in parsed_by_name:
+            for mr in parsed_by_name["match_leads_for_property"]:
+                if not mr.get("found"):
+                    sections.append(f"**Matching proattivo:** {mr.get('error')}")
+                else:
+                    prop = mr["property"]
+                    matches = mr.get("matches", [])
+                    if not matches:
+                        sections.append(
+                            f"Nessun lead attivo nel progetto `{mr.get('project_id')}` raggiunge la soglia di compatibilità per `{prop['id']}`."
+                        )
+                    else:
+                        lines = [
+                            f"**Lead prioritari da ricontattare per `{prop['id']}` ({prop['title']} - {prop['zone']}, {prop['sqm']} mq, {prop['price_eur']:,.0f} €):**"
+                        ]
+                        for m in matches:
+                            lines.append(
+                                f"- **`{m['lead_id']}` — {m['lead_name']}** (score **{m['match_score']}/100**, stato `{m['lead_status']}`): "
+                                f"{', '.join(m['reasons'])}."
+                            )
+                        sections.append("\n".join(lines))
 
         if "schedule_visit" in parsed_by_name or "update_lead_or_deal" in parsed_by_name:
             for item in parsed_by_name.get("schedule_visit", []):

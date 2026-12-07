@@ -215,5 +215,44 @@ def calculate_financial_estimate(
     return json.dumps(payload, ensure_ascii=False)
 
 
+@mcp.tool()
+def compare_properties(
+    property_ids: list[str],
+    lead_identifier: str | None = None,
+) -> str:
+    ctx = _require_verified_context()
+    result = _repo().compare_properties(
+        ctx,
+        property_ids=property_ids,
+        lead_identifier=lead_identifier,
+    )
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+def match_leads_for_property(property_id: str) -> str:
+    ctx = _require_verified_context()
+    result = _repo().match_leads_for_property(ctx, property_id=property_id)
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+def request_deal_approval(
+    property_id: str,
+    lead_identifier: str,
+    discount_pct: float,
+    notes: str = "",
+) -> str:
+    ctx = _require_verified_context()
+    result = _repo().request_deal_approval(
+        ctx,
+        property_id=property_id,
+        lead_identifier=lead_identifier,
+        discount_pct=discount_pct,
+        notes=notes,
+    )
+    return json.dumps(result, ensure_ascii=False)
+
+
 if __name__ == "__main__":
     mcp.run()

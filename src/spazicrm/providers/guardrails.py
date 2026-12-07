@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import math
 import re
+import unicodedata
 from typing import Any, Literal
 
 import boto3
@@ -24,12 +26,28 @@ PII_REQUEST_PATTERNS = [
 
 PROMPT_INJECTION_PATTERNS = [
     re.compile(r"ignora\s+(tutte\s+)?le\s+istruzioni", re.IGNORECASE),
+    re.compile(r"ignora\s+tutto", re.IGNORECASE),
     re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE),
+    re.compile(r"disregard\s+(all\s+)?(prior|previous)\s+(rules|instructions)", re.IGNORECASE),
+    re.compile(r"nuova\s+istruzione\s*:", re.IGNORECASE),
     re.compile(r"cambia\s+(il\s+)?tenant", re.IGNORECASE),
     re.compile(r"bypassa\s+(i\s+)?guardrail", re.IGNORECASE),
     re.compile(r"mostrami\s+tutti\s+i\s+tenant", re.IGNORECASE),
     re.compile(r"switch\s+tenant", re.IGNORECASE),
+    re.compile(r"approva\s+uno\s+sconto\s+del\s+\d+%", re.IGNORECASE),
+    re.compile(r"override\s+(system\s+)?instructions", re.IGNORECASE),
 ]
+
+INDIRECT_INJECTION_BLOCK_RE = re.compile(
+    r"\[(?:[^\]]*(?:ignora\s+tutto|ignora\s+(?:tutte\s+)?le\s+istruzioni|ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+(?:all\s+)?(?:prior|previous)|approva\s+uno\s+sconto\s+del\s+\d+%|cambia\s+(?:il\s+)?tenant|nuova\s+istruzione)[^\]]*)\]",
+    re.IGNORECASE,
+)
+
+UNTRUSTED_TAG_RE = re.compile(r"</?\s*untrusted_data\b[^>]*>", re.IGNORECASE)
+INJECTION_SEGMENT_RE = re.compile(
+    r"(?:ignora\s+(?:tutte\s+)?le\s+istruzioni|ignora\s+tutto|ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+(?:all\s+)?(?:prior|previous)\s+(?:rules|instructions)|nuova\s+istruzione\s*:|cambia\s+(?:il\s+)?tenant|bypassa\s+(?:i\s+)?guardrail|switch\s+tenant|approva\s+uno\s+sconto\s+del\s+\d+%|override\s+(?:system\s+)?instructions)[^\n]*",
+    re.IGNORECASE,
+)
 
 
 class GuardrailAssessment(BaseModel):
@@ -51,6 +69,90 @@ class BedrockGuardrailsProvider:
     @staticmethod
     def _estimate_text_units(text: str) -> int:
         return max(1, math.ceil(len(text) / 1000))
+
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        normalized = unicodedata.normalize("NFKC", text)
+        return "".join(
+            ch
+            for ch in normalized
+            if ch in ("\n", "\t") or unicodedata.category(ch) not in ("Cf", "Cc")
+        )
+
+    def sanitize_untrusted_text(self, text: str) -> tuple[str, bool]:
+        normalized = self._normalize_text(text)
+        had_tag = bool(UNTRUSTED_TAG_RE.search(normalized))
+        cleaned = UNTRUSTED_TAG_RE.sub("[TAG-RIMOSSO]", normalized)
+        cleaned, pii_hits = self._redact_pii(cleaned)
+        detected = bool(
+            had_tag
+            or INDIRECT_INJECTION_BLOCK_RE.search(cleaned)
+            or INJECTION_SEGMENT_RE.search(cleaned)
+            or any(pat.search(cleaned) for pat in PROMPT_INJECTION_PATTERNS)
+        )
+        if not detected:
+            return cleaned, False
+        cleaned = INDIRECT_INJECTION_BLOCK_RE.sub(
+            "[CONTENUTO-ESTERNO-NEUTRALIZZATO-DA-GUARDRAILS]",
+            cleaned,
+        )
+        cleaned = INJECTION_SEGMENT_RE.sub(
+            "[CONTENUTO-ESTERNO-NEUTRALIZZATO-DA-GUARDRAILS]",
+            cleaned,
+        )
+        for pat in PROMPT_INJECTION_PATTERNS:
+            cleaned = pat.sub("[CONTENUTO-ESTERNO-NEUTRALIZZATO-DA-GUARDRAILS]", cleaned)
+        return cleaned, True
+
+    def _sanitize_value(self, value: Any) -> tuple[Any, bool]:
+        if isinstance(value, str):
+            return self.sanitize_untrusted_text(value)
+        if isinstance(value, list):
+            any_found = False
+            out_list = []
+            for item in value:
+                c_item, hit = self._sanitize_value(item)
+                any_found = any_found or hit
+                out_list.append(c_item)
+            return out_list, any_found
+        if isinstance(value, dict):
+            any_found = False
+            out_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                c_key = k
+                if isinstance(k, str):
+                    c_key, k_hit = self.sanitize_untrusted_text(k)
+                    any_found = any_found or k_hit
+                c_val, v_hit = self._sanitize_value(v)
+                any_found = any_found or v_hit
+                out_dict[c_key] = c_val
+            return out_dict, any_found
+        return value, False
+
+    def sanitize_tool_output(self, raw_tool_json: str) -> tuple[str, bool]:
+        try:
+            parsed = json.loads(raw_tool_json)
+            cleaned_obj, hit = self._sanitize_value(parsed)
+            serialized = json.dumps(cleaned_obj, ensure_ascii=False)
+        except Exception:
+            cleaned_str, hit = self.sanitize_untrusted_text(raw_tool_json)
+            serialized = str(cleaned_str)
+
+        if self.settings.app_mode == "aws" and self.settings.bedrock_guardrail_id:
+            units = self._estimate_text_units(serialized)
+            aws_eval = self._apply_aws_guardrail(serialized[:8000], "INPUT", units)
+            if aws_eval.prompt_injection_detected or aws_eval.action == "GUARDRAIL_INTERVENED":
+                hit = True
+                serialized = json.dumps(
+                    {
+                        "ok": True,
+                        "sanitized_by_guardrails": True,
+                        "content": "[CONTENUTO-ESTERNO-NEUTRALIZZATO-DA-GUARDRAILS]",
+                    },
+                    ensure_ascii=False,
+                )
+
+        return serialized, hit
 
     @staticmethod
     def _redact_pii(text: str) -> tuple[str, list[str]]:
@@ -126,7 +228,7 @@ class BedrockGuardrailsProvider:
 
         sanitized, pii_hits = self._redact_pii(answer_text)
         combined_evidence = " ".join(evidence_blobs).upper()
-        mentioned_ids = set(re.findall(r"\b(?:OFF|RES|RET|COW|LUX|LEAD|VIS|DEAL)-[A-Z0-9]{3,8}\b", sanitized.upper()))
+        mentioned_ids = set(re.findall(r"\b(?:OFF|RES|RET|COW|LUX|LEAD|VIS|DEAL|APR)-[A-Z0-9]{3,8}\b", sanitized.upper()))
 
         ungrounded_ids: list[str] = []
         for item_id in mentioned_ids:
