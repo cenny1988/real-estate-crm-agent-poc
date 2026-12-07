@@ -7,6 +7,7 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/traces.jsonl
+data/eval_report.json
 dist/
 *.egg-info/
 .DS_Store

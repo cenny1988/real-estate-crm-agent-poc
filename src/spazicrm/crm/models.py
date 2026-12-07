@@ -1,10 +1,9 @@
-"""Modelli Pydantic per il dominio CRM immobiliare multi-tenant e multi-progetto."""
-
 from __future__ import annotations
 
+import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 PropertyType = Literal["ufficio", "appartamento", "negozio", "coworking"]
 ContractType = Literal["affitto", "vendita"]
@@ -12,18 +11,22 @@ PropertyStatus = Literal["disponibile", "in_trattativa", "locato", "venduto"]
 LeadStatus = Literal["nuovo", "qualificato", "visita_fissata", "offerta", "chiuso"]
 UserRole = Literal["consultant", "manager", "client_readonly", "admin"]
 
+SAFE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+WRITE_ALLOWED_ROLES: frozenset[str] = frozenset({"consultant", "manager", "admin"})
+
 
 class TenantContext(BaseModel):
-    """Contesto identità verificato (AgentCore Identity / JWT claims).
-
-    Non deve MAI essere modificabile dal testo del prompt utente: ogni accesso
-    a CRM, Knowledge Base e Memory viene filtrato rigidamente su tenant_id e project_id.
-    """
-
-    tenant_id: str = Field(default="agenzia-milano", description="Identificativo cliente/tenant proprietario dei dati.")
-    project_id: str = Field(default="proj-milano-uffici", description="Progetto/portafoglio autorizzato nella richiesta.")
-    actor_id: str = Field(default="consultant-luca", description="Utente autenticato che invoca l'agente.")
+    tenant_id: str = Field(default="agenzia-milano")
+    project_id: str = Field(default="proj-milano-uffici")
+    actor_id: str = Field(default="consultant-luca")
     role: UserRole = Field(default="consultant")
+
+    @field_validator("tenant_id", "project_id", "actor_id")
+    @classmethod
+    def validate_safe_identifier(cls, value: str) -> str:
+        if not SAFE_ID_PATTERN.match(value):
+            raise ValueError(f"Identificativo non valido: '{value}'.")
+        return value
 
 
 class PropertyRecord(BaseModel):
@@ -37,7 +40,7 @@ class PropertyRecord(BaseModel):
     zone: str
     address: str
     sqm: int
-    price_eur: float = Field(description="Canone mensile (€/mese) per affitto o prezzo totale (€) per vendita.")
+    price_eur: float
     condo_fees_monthly_eur: float = 0.0
     energy_class: str
     status: PropertyStatus
@@ -116,5 +119,6 @@ class FinancialEstimate(BaseModel):
     agency_commission_eur: float
     agency_commission_note: str
     security_deposit_eur: float | None = None
+    security_deposit_months: int | None = None
     annual_total_cost_eur: float | None = None
     estimated_gross_yield_pct: float | None = None

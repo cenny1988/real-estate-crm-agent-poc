@@ -1,0 +1,76 @@
+apiVersion: bedrock-agentcore.aws.amazon.com/v1
+kind: AgentApplication
+metadata:
+  name: spazicrm-ai-agent
+  region: eu-central-1
+  tags:
+    Service: spazicrm-ai
+    CostCenter: ai-agent-layer
+
+spec:
+  runtime:
+    framework: langgraph
+    pythonVersion: "3.12"
+    entrypoint: spazicrm.agentcore.runtime_app:app
+    sessionIsolation: microvm
+    timeoutSeconds: 60
+    environment:
+      APP_MODE: aws
+      AGENT_TOPOLOGY: single
+      BEDROCK_MODEL_ID: eu.anthropic.claude-3-7-sonnet-20250219-v1:0
+      ECONOMY_MODEL_ID: eu.amazon.nova-lite-v1:0
+      BEDROCK_GUARDRAIL_VERSION: "1"
+
+  identity:
+    workloadName: spazicrm-agent-workload
+    inboundAuth:
+      type: jwt_oauth2
+      discoveryUrl: "${OIDC_DISCOVERY_URL}"
+      issuer: "${OIDC_ISSUER}"
+      allowedAudiences:
+        - spazicrm-api
+      requiredClaims:
+        - tenant_id
+        - project_id
+        - sub
+        - role
+    outboundAuth:
+      type: iam_workload_identity
+
+  memory:
+    id: "${AGENTCORE_MEMORY_ID}"
+    namespaceTemplate: "/{tenant_id}/{project_id}/{actor_id}"
+    shortTermRetentionDays: 30
+    longTermStrategies:
+      - name: client_preferences_extractor
+        type: semantic_user_preferences
+
+  gateway:
+    protocol: mcp
+    endpoint: "${AGENTCORE_GATEWAY_URL}"
+    auth:
+      type: sigv4_and_signed_context
+    targets:
+      - name: spazicrm-crm-mcp
+        transport: streamable-http
+        serverModule: spazicrm.crm.mcp_server:mcp
+        scopes:
+          read: spazicrm.crm.read
+          write: spazicrm.crm.write
+        propagateHeaders:
+          - X-Tenant-Id
+          - X-Project-Id
+          - X-Actor-Id
+          - X-Actor-Role
+          - X-AgentCore-Context-Sig
+
+  observability:
+    opentelemetry:
+      enabled: true
+      cloudwatchLogGroup: /aws/bedrock-agentcore/spazicrm-ai
+      customAttributes:
+        - tenant_id
+        - project_id
+        - model_tier
+        - ai_credits
+        - margin_guard_status

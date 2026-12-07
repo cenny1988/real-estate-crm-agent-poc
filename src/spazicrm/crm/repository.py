@@ -1,19 +1,17 @@
-"""Repository CRM multi-tenant e calcolatore finanziario deterministico.
-
-Ogni query applica obbligatoriamente il filtro (tenant_id, project_id) proveniente
-dal TenantContext verificato (defense-in-depth contro cross-tenant / cross-project leakage).
-"""
-
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from spazicrm.crm.database import init_and_seed_db
 from spazicrm.crm.models import (
+    WRITE_ALLOWED_ROLES,
     DealRecord,
     FinancialEstimate,
     LeadRecord,
@@ -23,25 +21,28 @@ from spazicrm.crm.models import (
     VisitRecord,
 )
 
+SCHEDULE_FORMAT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$")
+
 
 class TenantAuthorizationError(PermissionError):
-    """Sollevata quando una combinazione tenant_id/project_id non è valida o autorizzata."""
+    pass
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class CRMRepository:
-    """Accesso strutturato e isolato per tenant/progetto ai dati del CRM aziendale."""
-
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         init_and_seed_db(self.db_path, reset=False)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         return conn
 
     def validate_tenant_project(self, ctx: TenantContext) -> dict[str, Any]:
-        """Verifica che project_id appartenga effettivamente a tenant_id."""
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -61,10 +62,20 @@ class CRMRepository:
             )
         return dict(row)
 
-    def list_tenants_and_projects(self) -> list[dict[str, Any]]:
+    def list_tenants_and_projects(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            tenants = conn.execute("SELECT * FROM tenants ORDER BY tenant_id").fetchall()
-            projects = conn.execute("SELECT * FROM projects ORDER BY tenant_id, project_id").fetchall()
+            if tenant_id:
+                tenants = conn.execute(
+                    "SELECT * FROM tenants WHERE tenant_id = ? ORDER BY tenant_id",
+                    (tenant_id,),
+                ).fetchall()
+                projects = conn.execute(
+                    "SELECT * FROM projects WHERE tenant_id = ? ORDER BY project_id",
+                    (tenant_id,),
+                ).fetchall()
+            else:
+                tenants = conn.execute("SELECT * FROM tenants ORDER BY tenant_id").fetchall()
+                projects = conn.execute("SELECT * FROM projects ORDER BY tenant_id, project_id").fetchall()
         proj_by_tenant: dict[str, list[dict[str, Any]]] = {}
         for p in projects:
             proj_by_tenant.setdefault(p["tenant_id"], []).append(dict(p))
@@ -152,8 +163,8 @@ class CRMRepository:
             clauses.append("LOWER(city) = LOWER(?)")
             params.append(city)
         if zone:
-            clauses.append("LOWER(zone) LIKE LOWER(?)")
-            params.append(f"%{zone}%")
+            clauses.append("LOWER(zone) LIKE LOWER(?) ESCAPE '\\'")
+            params.append(f"%{_escape_like(zone)}%")
         if min_sqm is not None:
             clauses.append("sqm >= ?")
             params.append(min_sqm)
@@ -197,7 +208,6 @@ class CRMRepository:
     def get_property_details(
         self, ctx: TenantContext, property_id: str
     ) -> PropertyDetailBundle | None:
-        """Restituisce i dettagli solo se l'immobile appartiene al (tenant_id, project_id) della richiesta."""
         self.validate_tenant_project(ctx)
         with self._connect() as conn:
             row = conn.execute(
@@ -269,7 +279,11 @@ class CRMRepository:
                 for d in deal_rows
             ]
 
-        return PropertyDetailBundle(property=prop, visits=visits, deals=deals)
+        return PropertyDetailBundle(
+            property=prop,
+            visits=[] if ctx.role == "client_readonly" else visits,
+            deals=[] if ctx.role == "client_readonly" else deals,
+        )
 
     def search_leads(
         self,
@@ -280,13 +294,16 @@ class CRMRepository:
         city: str | None = None,
     ) -> list[LeadRecord]:
         self.validate_tenant_project(ctx)
+        if ctx.role == "client_readonly":
+            raise TenantAuthorizationError("Accesso negato: il ruolo client_readonly non può consultare i lead.")
         clauses: list[str] = ["tenant_id = ?", "project_id = ?"]
         params: list[Any] = [ctx.tenant_id, ctx.project_id]
         if query:
+            escaped = _escape_like(query.strip())
             clauses.append(
-                "(LOWER(name) LIKE LOWER(?) OR LOWER(company) LIKE LOWER(?) OR UPPER(id) = UPPER(?))"
+                "(LOWER(name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(company) LIKE LOWER(?) ESCAPE '\\' OR UPPER(id) = UPPER(?))"
             )
-            params.extend([f"%{query}%", f"%{query}%", query])
+            params.extend([f"%{escaped}%", f"%{escaped}%", query.strip()])
         if status:
             clauses.append("LOWER(status) = LOWER(?)")
             params.append(status)
@@ -298,6 +315,20 @@ class CRMRepository:
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [self._row_to_lead(r) for r in rows]
+
+    def _resolve_unique_lead(self, ctx: TenantContext, lead_identifier: str) -> tuple[LeadRecord | None, str | None]:
+        cleaned = lead_identifier.strip()
+        if not cleaned or len(cleaned) < 2:
+            return None, "Identificativo lead troppo generico o vuoto."
+        leads = self.search_leads(ctx, query=cleaned)
+        if not leads:
+            return None, f"Lead '{lead_identifier}' non trovato nel progetto autorizzato ({ctx.project_id})."
+        exact = [l for l in leads if l.id.upper() == cleaned.upper() or l.name.lower() == cleaned.lower()]
+        if len(exact) == 1:
+            return exact[0], None
+        if len(leads) > 1:
+            return None, f"Identificativo lead '{lead_identifier}' ambiguo ({len(leads)} risultati): specifica l'ID esatto."
+        return leads[0], None
 
     def get_lead_profile(self, ctx: TenantContext, lead_identifier: str) -> dict[str, Any] | None:
         leads = self.search_leads(ctx, query=lead_identifier)
@@ -338,8 +369,15 @@ class CRMRepository:
         consultant_name: str = "Luca Esposito",
         notes: str = "",
     ) -> dict[str, Any]:
-        if ctx.role == "client_readonly":
-            return {"ok": False, "error": "Permesso negato: il ruolo client_readonly non può prenotare visite dirette."}
+        if ctx.role not in WRITE_ALLOWED_ROLES:
+            return {"ok": False, "error": f"Permesso negato: il ruolo '{ctx.role}' non è autorizzato a prenotare visite."}
+
+        if not SCHEDULE_FORMAT_RE.match(scheduled_at.strip()):
+            return {"ok": False, "error": "Formato data/ora non valido. Usa 'YYYY-MM-DD HH:MM'."}
+        try:
+            datetime.strptime(scheduled_at.strip(), "%Y-%m-%d %H:%M")
+        except ValueError:
+            return {"ok": False, "error": "Data/ora calendario non valida. Usa 'YYYY-MM-DD HH:MM'."}
 
         bundle = self.get_property_details(ctx, property_id)
         if not bundle:
@@ -353,31 +391,29 @@ class CRMRepository:
                 "error": f"L'immobile {bundle.property.id} è in stato '{bundle.property.status}' e non è visitabile.",
             }
 
-        leads = self.search_leads(ctx, query=lead_identifier)
-        if not leads:
-            return {
-                "ok": False,
-                "error": f"Lead '{lead_identifier}' non trovato nel progetto autorizzato ({ctx.project_id}).",
-            }
-        lead = leads[0]
+        lead, lead_err = self._resolve_unique_lead(ctx, lead_identifier)
+        if lead_err or not lead:
+            return {"ok": False, "error": lead_err}
 
-        with self._connect() as conn:
+        visit_id = f"VIS-{uuid.uuid4().hex[:8].upper()}"
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             conflict = conn.execute(
                 """
                 SELECT id FROM visits
                 WHERE tenant_id = ? AND project_id = ? AND property_id = ?
                   AND scheduled_at = ? AND status = 'programmata'
                 """,
-                (ctx.tenant_id, ctx.project_id, bundle.property.id, scheduled_at),
+                (ctx.tenant_id, ctx.project_id, bundle.property.id, scheduled_at.strip()),
             ).fetchone()
             if conflict:
+                conn.rollback()
                 return {
                     "ok": False,
                     "error": f"Slot {scheduled_at} già occupato per {bundle.property.id} (visita {conflict['id']}).",
                 }
 
-            count = conn.execute("SELECT COUNT(*) FROM visits").fetchone()[0]
-            visit_id = f"VIS-{count + 1:03d}"
             conn.execute(
                 """
                 INSERT INTO visits (
@@ -392,11 +428,13 @@ class CRMRepository:
                     bundle.property.id,
                     lead.id,
                     consultant_name,
-                    scheduled_at,
-                    notes,
+                    scheduled_at.strip(),
+                    notes[:500],
                 ),
             )
             conn.commit()
+        finally:
+            conn.close()
 
         return {
             "ok": True,
@@ -409,9 +447,9 @@ class CRMRepository:
                 "lead_id": lead.id,
                 "lead_name": lead.name,
                 "consultant_name": consultant_name,
-                "scheduled_at": scheduled_at,
+                "scheduled_at": scheduled_at.strip(),
                 "status": "programmata",
-                "notes": notes,
+                "notes": notes[:500],
             },
         }
 
@@ -426,17 +464,13 @@ class CRMRepository:
         offer_amount_eur: float | None = None,
         requested_discount_pct: float = 0.0,
     ) -> dict[str, Any]:
-        if ctx.role == "client_readonly":
-            return {"ok": False, "error": "Permesso negato: il ruolo client_readonly è in sola lettura."}
+        if ctx.role not in WRITE_ALLOWED_ROLES:
+            return {"ok": False, "error": f"Permesso negato: il ruolo '{ctx.role}' è in sola lettura."}
 
         valid_statuses = {"nuovo", "qualificato", "visita_fissata", "offerta", "chiuso"}
-        leads = self.search_leads(ctx, query=lead_identifier)
-        if not leads:
-            return {
-                "ok": False,
-                "error": f"Lead '{lead_identifier}' non trovato nel progetto autorizzato ({ctx.project_id}).",
-            }
-        lead = leads[0]
+        lead, lead_err = self._resolve_unique_lead(ctx, lead_identifier)
+        if lead_err or not lead:
+            return {"ok": False, "error": lead_err}
 
         if new_status and new_status not in valid_statuses:
             return {
@@ -444,21 +478,34 @@ class CRMRepository:
                 "error": f"Stato '{new_status}' non valido. Stati ammessi: {sorted(valid_statuses)}.",
             }
 
+        deal_bundle: PropertyDetailBundle | None = None
         if create_deal_property_id:
-            if not self.get_property_details(ctx, create_deal_property_id):
+            deal_bundle = self.get_property_details(ctx, create_deal_property_id)
+            if not deal_bundle:
                 return {
                     "ok": False,
                     "error": f"Immobile '{create_deal_property_id}' non accessibile nel progetto {ctx.project_id}.",
                 }
+            if deal_bundle.property.status not in ("disponibile", "in_trattativa"):
+                return {
+                    "ok": False,
+                    "error": f"Immobile '{deal_bundle.property.id}' in stato '{deal_bundle.property.status}': non è possibile registrare offerte.",
+                }
+            if offer_amount_eur is None or not math.isfinite(offer_amount_eur) or offer_amount_eur <= 0:
+                return {"ok": False, "error": "Importo offerta (offer_amount_eur) deve essere un numero finito positivo."}
+            if not math.isfinite(requested_discount_pct) or not (0.0 <= requested_discount_pct <= 50.0):
+                return {"ok": False, "error": "Sconto richiesto fuori intervallo consentito (0% - 50%)."}
 
         updated_status = new_status or lead.status
         updated_notes = lead.notes
         if append_note:
             stamp = datetime.now().strftime("%Y-%m-%d")
-            updated_notes = f"{lead.notes} | [{stamp}] {append_note}".strip(" |")
+            updated_notes = f"{lead.notes} | [{stamp}] {append_note[:300]}".strip(" |")
 
         created_deal: dict[str, Any] | None = None
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 UPDATE leads SET status = ?, notes = ?
@@ -466,11 +513,18 @@ class CRMRepository:
                 """,
                 (updated_status, updated_notes, lead.id, ctx.tenant_id, ctx.project_id),
             )
-            if create_deal_property_id and offer_amount_eur is not None:
-                deal_count = conn.execute("SELECT COUNT(*) FROM deals").fetchone()[0]
-                deal_id = f"DEAL-{deal_count + 1:03d}"
+            if deal_bundle and offer_amount_eur is not None:
+                deal_id = f"DEAL-{uuid.uuid4().hex[:8].upper()}"
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                deal_status = "in_approvazione" if requested_discount_pct > 5.0 else "bozza"
+                base_price = deal_bundle.property.price_eur
+                implied_discount_pct = (
+                    max(0.0, round(((base_price - offer_amount_eur) / base_price) * 100.0, 2))
+                    if base_price > 0
+                    else 0.0
+                )
+                effective_discount_pct = max(requested_discount_pct, implied_discount_pct)
+                approval_threshold = 3.0 if deal_bundle.property.contract_type == "vendita" else 5.0
+                deal_status = "in_approvazione" if effective_discount_pct > approval_threshold else "bozza"
                 conn.execute(
                     """
                     INSERT INTO deals (
@@ -482,12 +536,12 @@ class CRMRepository:
                         deal_id,
                         ctx.tenant_id,
                         ctx.project_id,
-                        create_deal_property_id.upper(),
+                        deal_bundle.property.id,
                         lead.id,
                         offer_amount_eur,
-                        requested_discount_pct,
+                        effective_discount_pct,
                         deal_status,
-                        append_note or "Offerta registrata da SpaziCRM AI",
+                        (append_note or "Offerta registrata da SpaziCRM AI")[:300],
                         now_str,
                     ),
                 )
@@ -495,13 +549,15 @@ class CRMRepository:
                     "id": deal_id,
                     "tenant_id": ctx.tenant_id,
                     "project_id": ctx.project_id,
-                    "property_id": create_deal_property_id.upper(),
+                    "property_id": deal_bundle.property.id,
                     "lead_id": lead.id,
                     "offer_amount_eur": offer_amount_eur,
-                    "requested_discount_pct": requested_discount_pct,
+                    "requested_discount_pct": effective_discount_pct,
                     "status": deal_status,
                 }
             conn.commit()
+        finally:
+            conn.close()
 
         return {
             "ok": True,
@@ -523,7 +579,6 @@ class CRMRepository:
         discount_pct: float = 0.0,
         expected_monthly_rent_eur: float | None = None,
     ) -> FinancialEstimate | dict[str, Any]:
-        """Calcolo deterministico conforme alla policy aziendale SpaziCRM."""
         bundle = self.get_property_details(ctx, property_id)
         if not bundle:
             return {
@@ -550,16 +605,17 @@ class CRMRepository:
             if prop.property_type in ("ufficio", "negozio"):
                 commission = round(annual_rent * 0.10, 2)
                 commission_note = "10% del canone annuo (locazione commerciale/uffici 6+6)."
-                deposit = round(discounted * 3.0, 2)
+                deposit_months = 3
             elif prop.property_type == "coworking":
                 commission = round(discounted * 1.0, 2)
                 commission_note = "1 mensilità (formula coworking flessibile)."
-                deposit = round(discounted * 2.0, 2)
+                deposit_months = 2
             else:
                 commission = round(annual_rent * 0.12, 2)
                 commission_note = "12% del canone annuo (locazione residenziale 4+4 / 3+2)."
-                deposit = round(discounted * 3.0, 2)
+                deposit_months = 3
 
+            deposit = round(discounted * deposit_months, 2)
             annual_total = round((discounted + prop.condo_fees_monthly_eur) * 12.0, 2)
 
             return FinancialEstimate(
@@ -575,6 +631,7 @@ class CRMRepository:
                 agency_commission_eur=commission,
                 agency_commission_note=commission_note,
                 security_deposit_eur=deposit,
+                security_deposit_months=deposit_months,
                 annual_total_cost_eur=annual_total,
             )
 
