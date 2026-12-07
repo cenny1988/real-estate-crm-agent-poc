@@ -47,6 +47,7 @@ class Settings(BaseSettings):
 
     api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000)
+    agentcore_gateway_allowed_hosts: str = Field(default="")
     cors_origins: str = Field(
         default="http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
     )
@@ -80,6 +81,14 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def gateway_allowed_host_list(self) -> list[str]:
+        return [
+            host.strip().lower()
+            for host in self.agentcore_gateway_allowed_hosts.split(",")
+            if host.strip()
+        ]
 
 
 @lru_cache(maxsize=1)

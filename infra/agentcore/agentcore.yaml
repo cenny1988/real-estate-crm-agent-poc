@@ -48,14 +48,17 @@ spec:
   gateway:
     protocol: mcp
     endpoint: "${AGENTCORE_GATEWAY_URL}"
+    targetsManifest: ./gateway-targets.yaml
     auth:
       type: sigv4_and_signed_context
     targets:
       - name: spazicrm-crm-mcp
         transport: streamable-http
-        serverModule: spazicrm.crm.mcp_server:mcp
+        serverModule: spazicrm.crm.mcp_server:create_mcp_http_app
+        path: /mcp
         scopes:
           read: spazicrm.crm.read
+          leadsRead: spazicrm.crm.leads.read
           write: spazicrm.crm.write
         propagateHeaders:
           - X-Tenant-Id

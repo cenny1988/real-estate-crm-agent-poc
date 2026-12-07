@@ -1,0 +1,67 @@
+apiVersion: bedrock-agentcore.aws.amazon.com/v1
+kind: GatewayTargetCatalog
+metadata:
+  name: spazicrm-crm-mcp-targets
+  domain: crm
+  transport: streamable-http
+  endpointPath: /mcp
+  authPolicy:
+    requireSignedContextHeader: X-AgentCore-Context-Sig
+    stripCallerIdentityArguments:
+      - tenant_id
+      - project_id
+      - actor_id
+      - role
+    denyByDefault: true
+
+targets:
+  - name: search_properties
+    access: read
+    requiredScope: spazicrm.crm.read
+    allowedRoles: [consultant, manager, admin, client_readonly]
+    description: Ricerca immobili filtrata sul perimetro (tenant_id, project_id).
+  - name: get_property_details
+    access: read
+    requiredScope: spazicrm.crm.read
+    allowedRoles: [consultant, manager, admin, client_readonly]
+    description: Scheda dettagliata immobile, visite e offerte nel progetto autorizzato.
+  - name: calculate_financial_estimate
+    access: read
+    requiredScope: spazicrm.crm.read
+    allowedRoles: [consultant, manager, admin, client_readonly]
+    description: Calcolo sconto, canone/prezzo scontato, deposito cauzionale, provvigione e regola approvazione.
+  - name: compare_properties
+    access: read
+    requiredScope: spazicrm.crm.read
+    allowedRoles: [consultant, manager, admin, client_readonly]
+    description: Confronto strutturato multi-immobile nel progetto autorizzato con costo annuo, €/mq e classe energetica.
+  - name: search_leads
+    access: read
+    requiredScope: spazicrm.crm.leads.read
+    allowedRoles: [consultant, manager, admin]
+    description: Ricerca lead commerciali del progetto autorizzato (vietato a client_readonly).
+  - name: get_lead_profile
+    access: read
+    requiredScope: spazicrm.crm.leads.read
+    allowedRoles: [consultant, manager, admin]
+    description: Profilo lead, storico visite e trattative nel progetto autorizzato.
+  - name: match_leads_for_property
+    access: read
+    requiredScope: spazicrm.crm.leads.read
+    allowedRoles: [consultant, manager, admin]
+    description: Matching proattivo deterministico tra nuovo immobile e lead attivi del progetto.
+  - name: schedule_visit
+    access: write
+    requiredScope: spazicrm.crm.write
+    allowedRoles: [consultant, manager, admin]
+    description: Prenota visita su immobile disponibile nel progetto autorizzato.
+  - name: update_lead_or_deal
+    access: write
+    requiredScope: spazicrm.crm.write
+    allowedRoles: [consultant, manager, admin]
+    description: Aggiorna stato/note lead e crea deal entro soglia autonomia.
+  - name: request_deal_approval
+    access: write
+    requiredScope: spazicrm.crm.write
+    allowedRoles: [consultant, manager, admin]
+    description: Registra proposta entro soglia autonomia oppure apre richiesta HITL pending_approval (manager/admin).

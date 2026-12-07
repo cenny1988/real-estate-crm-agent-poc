@@ -3,35 +3,72 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any, Iterator
 
 from mcp.server.mcpserver import MCPServer
 
-from spazicrm.config import get_settings
+from spazicrm.config import Settings, get_settings
 from spazicrm.crm.models import FinancialEstimate, TenantContext
 from spazicrm.crm.repository import CRMRepository, TenantAuthorizationError
 
 mcp = MCPServer("spazicrm-gateway-mcp")
 _verified_context: ContextVar[TenantContext | None] = ContextVar("spazicrm_verified_context", default=None)
+_active_db_path: ContextVar[Path | None] = ContextVar("spazicrm_mcp_db_path", default=None)
 
 
-def sign_gateway_context(ctx: TenantContext, secret: str) -> str:
+SIGNATURE_MAX_SKEW_SECONDS = 60
+SECURITY_HEADERS = frozenset(
+    {
+        "x-tenant-id",
+        "x-project-id",
+        "x-actor-id",
+        "x-actor-role",
+        "x-agentcore-context-sig",
+        "x-agentcore-timestamp",
+    }
+)
+
+
+def sign_gateway_context(
+    ctx: TenantContext,
+    secret: str,
+    *,
+    timestamp: int | None = None,
+) -> str:
     payload = f"{ctx.tenant_id}|{ctx.project_id}|{ctx.actor_id}|{ctx.role}"
+    if timestamp is not None:
+        payload = f"{payload}|{timestamp}"
     return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def verify_gateway_headers(headers: dict[str, str], secret: str) -> TenantContext:
+def verify_gateway_headers(
+    headers: dict[str, str],
+    secret: str,
+    *,
+    require_timestamp: bool = False,
+) -> TenantContext:
     norm = {k.lower(): v for k, v in headers.items()}
     sig = norm.get("x-agentcore-context-sig", "")
+    ts_raw = norm.get("x-agentcore-timestamp", "").strip()
+    ts_val: int | None = None
+    if require_timestamp or ts_raw:
+        try:
+            ts_val = int(ts_raw)
+        except ValueError as exc:
+            raise TenantAuthorizationError("Timestamp contesto AgentCore Gateway mancante o non valido.") from exc
+        if abs(int(time.time()) - ts_val) > SIGNATURE_MAX_SKEW_SECONDS:
+            raise TenantAuthorizationError("Firma contesto AgentCore Gateway scaduta (anti-replay).")
     ctx = TenantContext(
         tenant_id=norm.get("x-tenant-id", ""),
         project_id=norm.get("x-project-id", ""),
         actor_id=norm.get("x-actor-id", ""),
         role=norm.get("x-actor-role", "client_readonly"),
     )
-    expected = sign_gateway_context(ctx, secret)
+    expected = sign_gateway_context(ctx, secret, timestamp=ts_val)
     if not sig or not hmac.compare_digest(sig, expected):
         raise TenantAuthorizationError("Firma contesto AgentCore Gateway non valida o assente.")
     return ctx
@@ -63,6 +100,9 @@ def _require_verified_context() -> TenantContext:
 
 
 def _repo() -> CRMRepository:
+    override_path = _active_db_path.get()
+    if override_path is not None:
+        return CRMRepository(override_path)
     settings = get_settings()
     return CRMRepository(settings.resolve_path(settings.crm_db_path))
 
@@ -252,6 +292,116 @@ def request_deal_approval(
         notes=notes,
     )
     return json.dumps(result, ensure_ascii=False)
+
+
+class GatewayAuthASGIMiddleware:
+    def __init__(self, app: Any, *, secret: str, db_path: Path) -> None:
+        self.app = app
+        self.secret = secret
+        self.db_path = db_path
+        self.repo = CRMRepository(db_path)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope_type != "http":
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+
+        raw_headers = scope.get("headers") or []
+        headers: dict[str, str] = {}
+        duplicate_security_header = False
+        for raw_k, raw_v in raw_headers:
+            k = raw_k.decode("latin-1").lower()
+            v = raw_v.decode("latin-1")
+            if k in SECURITY_HEADERS and k in headers:
+                duplicate_security_header = True
+                break
+            headers[k] = v
+
+        error_detail: str | None = None
+        ctx: TenantContext | None = None
+        if duplicate_security_header:
+            error_detail = "Header di autenticazione MCP Gateway duplicati non consentiti."
+        else:
+            try:
+                ctx = verify_gateway_headers(headers, self.secret, require_timestamp=True)
+                self.repo.validate_tenant_project(ctx)
+            except TenantAuthorizationError as exc:
+                error_detail = str(exc)
+            except Exception:
+                error_detail = "Autorizzazione MCP Gateway negata: header o firma contesto non validi."
+
+        if error_detail is not None or ctx is None:
+            body = json.dumps(
+                {
+                    "type": "https://spazicrm.example/problems/mcp-gateway-unauthorized",
+                    "title": "MCP Gateway Authorization Denied",
+                    "status": 403,
+                    "detail": error_detail or "Autorizzazione MCP Gateway negata.",
+                    "instance": str(scope.get("path", "/mcp")),
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/problem+json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"x-content-type-options", b"nosniff"),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        ctx_token = _verified_context.set(ctx)
+        db_token = _active_db_path.set(self.db_path)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _active_db_path.reset(db_token)
+            _verified_context.reset(ctx_token)
+
+
+def create_mcp_http_app(
+    settings: Settings | None = None,
+    *,
+    host: str = "127.0.0.1",
+) -> Any:
+    cfg = settings or get_settings()
+    db_path = cfg.resolve_path(cfg.crm_db_path)
+    server = MCPServer("spazicrm-gateway-mcp")
+    for tool_fn in (
+        search_properties,
+        get_property_details,
+        search_leads,
+        get_lead_profile,
+        schedule_visit,
+        update_lead_or_deal,
+        calculate_financial_estimate,
+        compare_properties,
+        match_leads_for_property,
+        request_deal_approval,
+    ):
+        server.tool()(tool_fn)
+    starlette_app = server.streamable_http_app(
+        streamable_http_path="/mcp",
+        json_response=True,
+        stateless_http=True,
+        host=host,
+    )
+    return GatewayAuthASGIMiddleware(
+        starlette_app,
+        secret=cfg.gateway_signing_secret,
+        db_path=db_path,
+    )
 
 
 if __name__ == "__main__":

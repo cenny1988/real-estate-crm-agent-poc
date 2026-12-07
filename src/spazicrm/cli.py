@@ -278,6 +278,28 @@ def serve(
 
 
 @app.command()
+def mcp(
+    transport: Literal["stdio", "streamable-http"] = typer.Option(
+        "streamable-http",
+        help="Trasporto MCP Server CRM (streamable-http autenticato HMAC oppure stdio).",
+    ),
+    host: str = typer.Option("127.0.0.1"),
+    port: int = typer.Option(8002),
+) -> None:
+    from spazicrm.crm.mcp_server import create_mcp_http_app
+    from spazicrm.crm.mcp_server import mcp as mcp_instance
+
+    if transport == "stdio":
+        mcp_instance.run(transport="stdio")
+        return
+
+    settings = get_settings()
+    init_and_seed_db(settings.resolve_path(settings.crm_db_path))
+    app_asgi = create_mcp_http_app(settings, host=host)
+    uvicorn.run(app_asgi, host=host, port=port)
+
+
+@app.command()
 def reset() -> None:
     settings = get_settings()
     init_and_seed_db(settings.resolve_path(settings.crm_db_path), reset=True)

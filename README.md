@@ -37,11 +37,22 @@ uv run spazicrm chat --tenant agenzia-milano --project proj-milano-uffici
 uv run spazicrm serve
 ```
 
-## Server MCP Standalone
+## Server MCP Standalone (East-West)
+
+Puoi avviare il server MCP CRM come microservizio HTTP autenticato HMAC-SHA256 (`X-AgentCore-Context-Sig`) oppure in `stdio`:
 
 ```bash
-uv run python -m spazicrm.crm.mcp_server
+# Avvia MCP Server CRM su Streamable-HTTP (porta 8002, deny-by-default senza firma)
+uv run spazicrm mcp --transport streamable-http --port 8002
+
+# In un altro terminale, punta l'agente verso il MCP Server locale via HTTP reale
+AGENTCORE_GATEWAY_URL=http://127.0.0.1:8002/mcp uv run spazicrm serve
 ```
+
+## Gateway North-South & East-West (AWS)
+
+- **North-South (AWS API Gateway REST Regional)**: specifica OpenAPI 3.0.3 in [`infra/openapi/spazicrm-api.yaml`](infra/openapi/spazicrm-api.yaml) (con `responseTransferMode: STREAM` su `POST /api/v1/ag-ui` e `BUFFERED` sugli endpoint REST) + stack CloudFormation in [`infra/cloudformation/apigw-north-south-stack.yaml`](infra/cloudformation/apigw-north-south-stack.yaml).
+- **East-West (AgentCore / MCP Gateway)**: manifest in [`infra/agentcore/agentcore.yaml`](infra/agentcore/agentcore.yaml) e catalogo target 10 tool CRM in [`infra/agentcore/gateway-targets.yaml`](infra/agentcore/gateway-targets.yaml).
 
 ## Test automatici
 
@@ -52,5 +63,6 @@ uv run pytest -v
 ## Passaggio su AWS Bedrock & AgentCore (`APP_MODE=aws`)
 
 1. Distribuisci lo stack base in `infra/cloudformation/bedrock-spazicrm-stack.yaml` (S3 KB, Guardrail, DynamoDB Ledger, IAM Role) e carica `data/knowledge_base/*.md` nella Bedrock Knowledge Base.
-2. Copia `.env.example` in `.env`, imposta `APP_MODE=aws` e inserisci gli ID delle risorse AWS (`BEDROCK_KB_ID`, `BEDROCK_GUARDRAIL_ID`, `AGENTCORE_MEMORY_ID`, `AGENTCORE_GATEWAY_URL`).
-3. Installa il runtime opzionale `uv sync --extra aws-agentcore` e deploya con AgentCore CLI usando il manifest `infra/agentcore/agentcore.yaml`.
+2. Carica `infra/openapi/spazicrm-api.yaml` su S3 e distribuisci lo stack North-South `infra/cloudformation/apigw-north-south-stack.yaml` (AWS API Gateway Regional + Cognito Authorizer + VPC Link + UsagePlan).
+3. Copia `.env.example` in `.env`, imposta `APP_MODE=aws` e inserisci gli ID delle risorse AWS (`BEDROCK_KB_ID`, `BEDROCK_GUARDRAIL_ID`, `AGENTCORE_MEMORY_ID`, `AGENTCORE_GATEWAY_URL`).
+4. Installa il runtime opzionale `uv sync --extra aws-agentcore` e deploya con AgentCore CLI usando il manifest `infra/agentcore/agentcore.yaml`.

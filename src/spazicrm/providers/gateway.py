@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+import uuid
+from collections import OrderedDict
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
@@ -23,10 +27,37 @@ class ToolInvocationResult(BaseModel):
     gateway_mode: str = "simulated_mcp"
 
 
+MAX_MCP_SESSIONS = 500
+
+
 class AgentCoreGatewayClient:
     def __init__(self, settings: Settings, crm_repo: CRMRepository) -> None:
         self.settings = settings
         self.crm_repo = crm_repo
+        self._mcp_sessions: OrderedDict[tuple[str, str, str, str, str], str] = OrderedDict()
+        self._session_lock = threading.Lock()
+
+    def _remote_gateway_mode(self) -> str | None:
+        url = self.settings.agentcore_gateway_url.strip()
+        if not url:
+            return None
+        parsed = urlparse(url)
+        if parsed.username or parsed.password:
+            return None
+        hostname = (parsed.hostname or "").lower()
+        if self.settings.app_mode == "aws":
+            if parsed.scheme != "https" or not hostname:
+                return None
+            allowed_hosts = self.settings.gateway_allowed_host_list
+            if allowed_hosts:
+                if hostname not in allowed_hosts:
+                    return None
+            elif not hostname.endswith(".amazonaws.com"):
+                return None
+            return "aws_agentcore_gateway_mcp"
+        if parsed.scheme == "http" and hostname in {"127.0.0.1", "localhost"}:
+            return "local_http_mcp_gateway"
+        return None
 
     def list_tools_manifest(self) -> list[dict[str, str]]:
         return [
@@ -55,7 +86,22 @@ class AgentCoreGatewayClient:
         }
         start = time.perf_counter()
 
-        if self.settings.app_mode == "aws" and self.settings.agentcore_gateway_url.startswith("https://"):
+        if self.settings.app_mode == "aws":
+            remote_mode = self._remote_gateway_mode()
+            if remote_mode is None:
+                elapsed = round((time.perf_counter() - start) * 1000, 2)
+                return ToolInvocationResult(
+                    tool_name=tool_name,
+                    domain="crm",
+                    arguments=sanitized_args,
+                    output={"ok": False, "error": "AGENTCORE_GATEWAY_URL non valida o host non autorizzato in modalità aws."},
+                    duration_ms=elapsed,
+                    ok=False,
+                    gateway_mode="aws_agentcore_gateway_mcp",
+                )
+        else:
+            remote_mode = self._remote_gateway_mode()
+        if remote_mode is not None:
             try:
                 output = self._invoke_remote_mcp_gateway(ctx, tool_name, sanitized_args)
                 elapsed = round((time.perf_counter() - start) * 1000, 2)
@@ -66,7 +112,7 @@ class AgentCoreGatewayClient:
                     output=output,
                     duration_ms=elapsed,
                     ok=bool(output.get("ok", True)),
-                    gateway_mode="aws_agentcore_gateway_mcp",
+                    gateway_mode=remote_mode,
                 )
             except Exception:
                 elapsed = round((time.perf_counter() - start) * 1000, 2)
@@ -77,7 +123,7 @@ class AgentCoreGatewayClient:
                     output={"ok": False, "error": "Errore di comunicazione con AgentCore Gateway MCP."},
                     duration_ms=elapsed,
                     ok=False,
-                    gateway_mode="aws_agentcore_gateway_mcp",
+                    gateway_mode=remote_mode,
                 )
 
         output = self._dispatch_local_crm_tool(ctx, tool_name, sanitized_args)
@@ -92,44 +138,129 @@ class AgentCoreGatewayClient:
             gateway_mode="simulated_mcp",
         )
 
+    @staticmethod
+    def _parse_mcp_http_payload(response: httpx.Response) -> dict[str, Any]:
+        content_type = response.headers.get("content-type", "")
+        if "text/event-stream" in content_type:
+            data_lines = [
+                line.strip()[5:].strip()
+                for line in response.text.splitlines()
+                if line.strip().startswith("data:") and line.strip()[5:].strip() not in {"", "[DONE]"}
+            ]
+            if not data_lines:
+                raise ValueError("Stream SSE MCP vuoto.")
+            return json.loads(data_lines[-1])
+        return response.json()
+
+    def _build_signed_headers(
+        self,
+        ctx: TenantContext,
+        session_id: str | None = None,
+    ) -> dict[str, str]:
+        ts = int(time.time())
+        sig = sign_gateway_context(ctx, self.settings.gateway_signing_secret, timestamp=ts)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "X-Tenant-Id": ctx.tenant_id,
+            "X-Project-Id": ctx.project_id,
+            "X-Actor-Id": ctx.actor_id,
+            "X-Actor-Role": ctx.role,
+            "X-AgentCore-Timestamp": str(ts),
+            "X-AgentCore-Context-Sig": sig,
+            "X-AgentCore-Workload": self.settings.agentcore_identity_workload_name,
+        }
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
+        return headers
+
+    def _ensure_mcp_session(self, ctx: TenantContext) -> str | None:
+        url = self.settings.agentcore_gateway_url.strip()
+        cache_key = (url, ctx.tenant_id, ctx.project_id, ctx.actor_id, ctx.role)
+        with self._session_lock:
+            existing = self._mcp_sessions.get(cache_key)
+        if existing:
+            return existing
+
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": f"init-{uuid.uuid4().hex[:8]}",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "spazicrm-agent-gateway-client", "version": "2.0.0"},
+            },
+        }
+        init_resp = httpx.post(
+            url,
+            json=init_payload,
+            headers=self._build_signed_headers(ctx),
+            timeout=15.0,
+            follow_redirects=False,
+        )
+        init_resp.raise_for_status()
+        session_id = init_resp.headers.get("mcp-session-id")
+        if session_id and len(session_id) <= 128:
+            notif_resp = httpx.post(
+                url,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                headers=self._build_signed_headers(ctx, session_id=session_id),
+                timeout=15.0,
+                follow_redirects=False,
+            )
+            notif_resp.raise_for_status()
+            with self._session_lock:
+                if len(self._mcp_sessions) >= MAX_MCP_SESSIONS:
+                    self._mcp_sessions.popitem(last=False)
+                self._mcp_sessions[cache_key] = session_id
+            return session_id
+        return None
+
     def _invoke_remote_mcp_gateway(
         self,
         ctx: TenantContext,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        allow_retry: bool = True,
     ) -> dict[str, Any]:
+        url = self.settings.agentcore_gateway_url.strip()
+        session_id = self._ensure_mcp_session(ctx)
         payload = {
             "jsonrpc": "2.0",
-            "id": f"call-{tool_name}",
+            "id": f"call-{tool_name}-{uuid.uuid4().hex[:8]}",
             "method": "tools/call",
             "params": {
                 "name": tool_name,
                 "arguments": arguments,
             },
         }
-        sig = sign_gateway_context(ctx, self.settings.gateway_signing_secret)
-        headers = {
-            "Content-Type": "application/json",
-            "X-Tenant-Id": ctx.tenant_id,
-            "X-Project-Id": ctx.project_id,
-            "X-Actor-Id": ctx.actor_id,
-            "X-Actor-Role": ctx.role,
-            "X-AgentCore-Context-Sig": sig,
-            "X-AgentCore-Workload": self.settings.agentcore_identity_workload_name,
-        }
         response = httpx.post(
-            self.settings.agentcore_gateway_url,
+            url,
             json=payload,
-            headers=headers,
+            headers=self._build_signed_headers(ctx, session_id=session_id),
             timeout=15.0,
+            follow_redirects=False,
         )
+        if response.status_code == 404 and session_id and allow_retry:
+            cache_key = (url, ctx.tenant_id, ctx.project_id, ctx.actor_id, ctx.role)
+            with self._session_lock:
+                self._mcp_sessions.pop(cache_key, None)
+            return self._invoke_remote_mcp_gateway(ctx, tool_name, arguments, allow_retry=False)
+
         response.raise_for_status()
-        data = response.json()
+        data = self._parse_mcp_http_payload(response)
+        if "error" in data and data["error"]:
+            return {"ok": False, "error": str(data["error"].get("message", "Errore MCP JSON-RPC."))}
         result = data.get("result", data)
         if isinstance(result, dict) and isinstance(result.get("content"), list) and result["content"]:
             first = result["content"][0]
             if isinstance(first, dict) and "text" in first:
-                return json.loads(first["text"])
+                try:
+                    return json.loads(first["text"])
+                except Exception:
+                    return {"ok": not bool(result.get("isError")), "text": first["text"]}
         return result if isinstance(result, dict) else {"ok": True, "data": result}
 
     def _dispatch_local_crm_tool(

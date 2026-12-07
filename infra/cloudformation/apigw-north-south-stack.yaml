@@ -1,0 +1,149 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SpaziCRM AI - North-South AWS API Gateway REST (Regional) con Cognito Authorizer, VPC Link, Throttling e Response Streaming SSE su /api/v1/ag-ui.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  CognitoUserPoolArn:
+    Type: String
+    Description: ARN del Cognito User Pool per validazione JWT Bearer North-South.
+  VpcLinkId:
+    Type: String
+    Description: ID del VPC Link verso il runtime privato SpaziCRM AI (ECS/Fargate o AgentCore).
+  BackendHost:
+    Type: String
+    AllowedPattern: "^[a-zA-Z0-9.-]+(:[0-9]+)?$"
+    Description: Hostname interno del runtime SpaziCRM AI raggiungibile tramite VPC Link.
+  WebAclArn:
+    Type: String
+    Default: ""
+    Description: ARN opzionale AWS WAFv2 WebACL da associare allo stage API Gateway.
+  AccessLogsKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: ARN opzionale KMS CMK per cifratura CloudWatch Access Logs.
+  OpenApiBucketName:
+    Type: String
+    Description: Bucket S3 contenente la specifica OpenAPI 3.0.3 (spazicrm-api.yaml).
+  OpenApiObjectKey:
+    Type: String
+    Default: openapi/spazicrm-api.yaml
+  ThrottleRateLimit:
+    Type: Number
+    Default: 50
+  ThrottleBurstLimit:
+    Type: Number
+    Default: 100
+
+Conditions:
+  HasWebAcl: !Not [!Equals [!Ref WebAclArn, ""]]
+  HasLogsKmsKey: !Not [!Equals [!Ref AccessLogsKmsKeyArn, ""]]
+
+Resources:
+  ApiGatewayAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/spazicrm-ai-${EnvironmentName}"
+      RetentionInDays: 30
+      KmsKeyId: !If [HasLogsKmsKey, !Ref AccessLogsKmsKeyArn, !Ref "AWS::NoValue"]
+
+  SpaziCRMRestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "spazicrm-ai-api-${EnvironmentName}"
+      Description: North-South REST + AG-UI SSE Streaming API Gateway per SpaziCRM AI.
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      BodyS3Location:
+        Bucket: !Ref OpenApiBucketName
+        Key: !Ref OpenApiObjectKey
+      FailOnWarnings: true
+      Tags:
+        - Key: Service
+          Value: spazicrm-ai
+        - Key: Layer
+          Value: north-south-apigw
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  CognitoJwtAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: !Sub "spazicrm-cognito-jwt-${EnvironmentName}"
+      Type: COGNITO_USER_POOLS
+      RestApiId: !Ref SpaziCRMRestApi
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - !Ref CognitoUserPoolArn
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    Properties:
+      RestApiId: !Ref SpaziCRMRestApi
+      Description: !Sub "Deployment ${EnvironmentName} con responseTransferMode STREAM su /api/v1/ag-ui"
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref SpaziCRMRestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref EnvironmentName
+      TracingEnabled: true
+      Variables:
+        vpcLinkId: !Ref VpcLinkId
+        backendHost: !Ref BackendHost
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          LoggingLevel: INFO
+          DataTraceEnabled: false
+          MetricsEnabled: true
+          ThrottlingBurstLimit: !Ref ThrottleBurstLimit
+          ThrottlingRateLimit: !Ref ThrottleRateLimit
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiGatewayAccessLogs.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","sub":"$context.authorizer.claims.sub","tenantId":"$context.authorizer.claims.custom:tenant_id","method":"$context.httpMethod","resource":"$context.resourcePath","status":"$context.status","latencyMs":"$context.responseLatency"}'
+      Tags:
+        - Key: Service
+          Value: spazicrm-ai
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  ApiStageWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: HasWebAcl
+    DependsOn: ApiStage
+    Properties:
+      ResourceArn: !Sub "arn:aws:apigateway:${AWS::Region}::/restapis/${SpaziCRMRestApi}/stages/${EnvironmentName}"
+      WebACLArn: !Ref WebAclArn
+
+  TenantStandardUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ApiStage
+    Properties:
+      UsagePlanName: !Sub "spazicrm-tenant-standard-${EnvironmentName}"
+      Description: Rate limit e quota mensile standard per tenant SpaziCRM AI.
+      ApiStages:
+        - ApiId: !Ref SpaziCRMRestApi
+          Stage: !Ref EnvironmentName
+      Throttle:
+        RateLimit: !Ref ThrottleRateLimit
+        BurstLimit: !Ref ThrottleBurstLimit
+      Quota:
+        Limit: 50000
+        Period: MONTH
+
+Outputs:
+  RestApiId:
+    Value: !Ref SpaziCRMRestApi
+  InvokeBaseUrl:
+    Value: !Sub "https://${SpaziCRMRestApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}"
+  ChatEndpointUrl:
+    Value: !Sub "https://${SpaziCRMRestApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}/api/v1/chat"
+  AguiStreamUrl:
+    Value: !Sub "https://${SpaziCRMRestApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}/api/v1/ag-ui"
+  AccessLogGroupName:
+    Value: !Ref ApiGatewayAccessLogs

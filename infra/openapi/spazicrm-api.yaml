@@ -1,0 +1,717 @@
+openapi: 3.0.3
+info:
+  title: SpaziCRM AI Agent API
+  version: 2.0.0
+  description: >-
+    API North-South dell'agente conversazionale immobiliare multi-tenant SpaziCRM AI
+    (LangGraph + Amazon Bedrock + AgentCore). Espone due endpoint conversazionali
+    complementari: POST /api/v1/chat (sincrono JSON con payload completo di trasparenza,
+    HITL, citazioni RAG, FinOps e Idempotency-Key) e POST /api/v1/ag-ui (streaming SSE
+    standard AG-UI in tempo reale con AWS API Gateway responseTransferMode STREAM).
+servers:
+  - url: https://api.spazicrm.example.com/v1
+    description: AWS API Gateway Regional Endpoint (produzione)
+x-amazon-apigateway-api-key-source: HEADER
+x-amazon-apigateway-request-validators:
+  validate-body-and-params:
+    validateRequestBody: true
+    validateRequestParameters: true
+x-amazon-apigateway-request-validator: validate-body-and-params
+security:
+  - cognito:
+      - spazicrm/agent.chat
+paths:
+  /api/v1/health:
+    get:
+      operationId: getAgentHealth
+      summary: Health check minimale del runtime agente
+      description: >-
+        Verifica lo stato operativo del servizio e la modalità attiva (simulated o aws)
+        senza esporre tenant, pricing o metadati interni sensibili.
+      tags: [health]
+      security: []
+      responses:
+        '200':
+          description: Servizio operativo
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/health
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/chat:
+    post:
+      operationId: invokeAgentChat
+      summary: Invocazione conversazionale sincrona JSON (trasparenza completa + HITL)
+      description: >-
+        Esegue il grafo LangGraph multi-tenant in modalità request/response JSON sincrona.
+        Usala rispetto a POST /api/v1/ag-ui quando il client necessita del payload strutturato
+        completo in un'unica risposta (tool calls, fonti RAG KB, esito Bedrock Guardrails,
+        card pending_approval HITL, metering FinOps con hash HMAC-SHA256) e supporto
+        Idempotency-Key anti-doppio addebito. Richiede Bearer JWT Cognito con claim
+        tenant_id, project_id, sub e role.
+      tags: [agent, chat]
+      x-roles: [consultant, manager, admin, client_readonly]
+      security:
+        - cognito:
+            - spazicrm/agent.chat
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+      responses:
+        '200':
+          description: Risposta agente grounded con metadati di trasparenza e FinOps
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentChatResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+        '409':
+          $ref: '#/components/responses/ConflictProblem'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: POST
+        uri: https://${stageVariables.backendHost}/api/v1/chat
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/ag-ui:
+    post:
+      operationId: streamAgentAgui
+      summary: Invocazione conversazionale in streaming SSE standard AG-UI
+      description: >-
+        Esegue lo stesso grafo LangGraph multi-tenant di POST /api/v1/chat (con identico
+        enforcement JWT, isolamento tenant/progetto, Guardrails e FinOps ledger) emettendo
+        eventi tipizzati Server-Sent Events (text/event-stream) conformi al protocollo
+        AG-UI (RUN_STARTED, STEP_STARTED, TOOL_CALL_START/ARGS/RESULT, TEXT_MESSAGE_CONTENT,
+        RUN_FINISHED). Usala rispetto a POST /api/v1/chat per UX conversazionali a bassa
+        latenza percepita (token-by-token) o client standard AG-UI/CopilotKit. Configurata
+        su AWS API Gateway REST con responseTransferMode STREAM (fino a 15 minuti).
+      tags: [agent, streaming, ag-ui]
+      x-roles: [consultant, manager, admin, client_readonly]
+      security:
+        - cognito:
+            - spazicrm/agent.chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AguiRunRequest'
+      responses:
+        '200':
+          description: Stream Server-Sent Events (AG-UI protocol)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"Trovati 3 uffici"}\n\n'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+        '422':
+          $ref: '#/components/responses/ValidationProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: POST
+        uri: https://${stageVariables.backendHost}/api/v1/ag-ui
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: STREAM
+
+  /api/v1/crm/properties:
+    get:
+      operationId: listAuthorizedProperties
+      summary: Elenca immobili del solo progetto autorizzato
+      description: >-
+        Restituisce il catalogo immobili filtrato deterministicamente sul perimetro
+        (tenant_id, project_id) estratto dal JWT autenticato.
+      tags: [crm]
+      x-roles: [consultant, manager, admin, client_readonly]
+      security:
+        - cognito:
+            - spazicrm/crm.read
+      parameters:
+        - name: city
+          in: query
+          schema: { type: string }
+        - name: property_type
+          in: query
+          schema: { type: string }
+        - name: contract_type
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, default: tutti }
+      responses:
+        '200':
+          description: Lista immobili autorizzati
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopedListResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/crm/properties
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/crm/leads:
+    get:
+      operationId: listAuthorizedLeads
+      summary: Elenca lead attivi del progetto autorizzato (escluso client_readonly)
+      description: >-
+        Restituisce i lead nel perimetro (tenant_id, project_id) per ruoli commerciali
+        o amministrativi. Bloccato con 403 per client_readonly.
+      tags: [crm]
+      x-roles: [consultant, manager, admin]
+      security:
+        - cognito:
+            - spazicrm/crm.leads.read
+      parameters:
+        - name: query
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Lista lead autorizzati
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopedListResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/crm/leads
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/memory:
+    get:
+      operationId: getAgentMemory
+      summary: Legge i fatti long-term e lo storico short-term AgentCore Memory
+      description: >-
+        Restituisce la memoria isolata per namespace /{tenant_id}/{project_id}/{actor_id}.
+      tags: [memory]
+      x-roles: [consultant, manager, admin, client_readonly]
+      security:
+        - cognito:
+            - spazicrm/agent.chat
+      parameters:
+        - name: session_id
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Snapshot memoria utente nel progetto autorizzato
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/memory
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/traces:
+    get:
+      operationId: listExecutionTraces
+      summary: Consulta le tracce di esecuzione observability dell'agente
+      description: >-
+        Restituisce le tracce sanitizzate del progetto autorizzato. I consultant vedono
+        solo le proprie tracce; manager e admin vedono il perimetro di progetto.
+      tags: [observability]
+      x-roles: [consultant, manager, admin]
+      security:
+        - cognito:
+            - spazicrm/observability.read
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Tracce recenti sanitizzate
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopedListResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/traces
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/traces/{trace_id}:
+    parameters:
+      - name: trace_id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getExecutionTraceById
+      summary: Dettaglio di una singola traccia di esecuzione
+      description: >-
+        Restituisce il dettaglio sanitizzato della traccia nel perimetro autorizzato
+        (i consultant possono accedere solo alle proprie tracce).
+      tags: [observability]
+      x-roles: [consultant, manager, admin]
+      security:
+        - cognito:
+            - spazicrm/observability.read
+      responses:
+        '200':
+          description: Dettaglio traccia di esecuzione
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+        '404':
+          $ref: '#/components/responses/NotFoundProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/traces/{trace_id}
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+        requestParameters:
+          integration.request.path.trace_id: method.request.path.trace_id
+
+  /api/v1/admin/tenants:
+    get:
+      operationId: listTenantConfiguration
+      summary: Consulta configurazione tenant e progetti autorizzati
+      description: >-
+        Restituisce i metadati operativi e i progetti autorizzati: i manager vedono
+        solo il proprio progetto, gli admin vedono tutti i progetti del tenant.
+      tags: [admin]
+      x-roles: [manager, admin]
+      security:
+        - cognito:
+            - spazicrm/admin.read
+      responses:
+        '200':
+          description: Configurazione tenant e progetti
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/admin/tenants
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/approvals:
+    get:
+      operationId: listPendingApprovals
+      summary: Elenca richieste di approvazione Human-in-the-Loop (HITL)
+      description: >-
+        Restituisce le proposte commerciali in attesa o già decise nel progetto autorizzato.
+        I consultant vedono solo le proprie richieste; manager e admin vedono il progetto.
+      tags: [hitl, governance]
+      x-roles: [consultant, manager, admin]
+      security:
+        - cognito:
+            - spazicrm/approvals.read
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Lista richieste HITL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopedListResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/approvals
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/approvals/{approval_id}/decision:
+    parameters:
+      - name: approval_id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: decidePendingApproval
+      summary: Approva o rifiuta una proposta Human-in-the-Loop (HITL)
+      description: >-
+        Esegue la transizione atomica (BEGIN IMMEDIATE) di una richiesta HITL da pending
+        a approved (creando il deal accettato e aggiornando il lead) o rejected. Applica
+        RBAC (manager/admin, admin oltre soglia Direzione) e Segregation of Duties
+        (chi ha creato la richiesta non può auto-approvarla).
+      tags: [hitl, governance]
+      x-roles: [manager, admin]
+      security:
+        - cognito:
+            - spazicrm/approvals.decide
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApprovalDecisionRequest'
+      responses:
+        '200':
+          description: Decisione HITL applicata
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+        '404':
+          $ref: '#/components/responses/NotFoundProblem'
+        '409':
+          $ref: '#/components/responses/ConflictProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: POST
+        uri: https://${stageVariables.backendHost}/api/v1/approvals/{approval_id}/decision
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+        requestParameters:
+          integration.request.path.approval_id: method.request.path.approval_id
+
+  /api/v1/billing/summary:
+    get:
+      operationId: getBillingSummary
+      summary: Riepilogo FinOps mensile, margine lordo e stato Margin Guard
+      description: >-
+        Restituisce anteprima fattura, costi AWS per servizio, AI Credits, margine lordo,
+        stato Margin Guard e verifica integrità catena HMAC-SHA256 del ledger.
+      tags: [finops, billing]
+      x-roles: [manager, admin]
+      security:
+        - cognito:
+            - spazicrm/billing.read
+      parameters:
+        - name: scope_project_only
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        '200':
+          description: Riepilogo FinOps tenant/progetto
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/billing/summary
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/billing/statement:
+    get:
+      operationId: exportBillingStatement
+      summary: Estratto conto verificabile del consumo AI (JSON o CSV)
+      description: >-
+        Esporta le righe del usage_ledger con hash di integrità HMAC-SHA256 in formato
+        JSON oppure CSV protetto da formula injection.
+      tags: [finops, billing]
+      x-roles: [manager, admin]
+      security:
+        - cognito:
+            - spazicrm/billing.read
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, csv], default: json }
+        - name: scope_project_only
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        '200':
+          description: Estratto conto verificabile
+          content:
+            application/json:
+              schema:
+                type: object
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/billing/statement
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+  /api/v1/evals/latest:
+    get:
+      operationId: getLatestEvaluationReport
+      summary: Legge l'ultimo report della suite golden di evaluation
+      description: >-
+        Restituisce l'ultimo scorecard di qualità e quality gates (isolamento 100%,
+        PII 100%, indirect injection 100%, Tool F1, Grounding).
+      tags: [evaluation, governance]
+      x-roles: [manager, admin]
+      security:
+        - cognito:
+            - spazicrm/evals.read
+      responses:
+        '200':
+          description: Ultimo report di evaluation
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/UnauthorizedProblem'
+        '403':
+          $ref: '#/components/responses/ForbiddenProblem'
+        '404':
+          $ref: '#/components/responses/NotFoundProblem'
+      x-amazon-apigateway-integration:
+        type: http_proxy
+        httpMethod: GET
+        uri: https://${stageVariables.backendHost}/api/v1/evals/latest
+        connectionType: VPC_LINK
+        connectionId: ${stageVariables.vpcLinkId}
+        responseTransferMode: BUFFERED
+
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Chiave idempotenza (TTL 300s) per prevenire doppio addebito su retry.
+      schema:
+        type: string
+        maxLength: 128
+
+  responses:
+    UnauthorizedProblem:
+      description: Token JWT mancante o non valido
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    ForbiddenProblem:
+      description: Ruolo o perimetro tenant/progetto non autorizzato
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    NotFoundProblem:
+      description: Risorsa non trovata nel perimetro autorizzato
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    ConflictProblem:
+      description: Conflitto stato o Idempotency-Key con payload diverso
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    ValidationProblem:
+      description: Errore di validazione payload
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, app_mode, agent_topology]
+      properties:
+        status: { type: string, example: ok }
+        app_mode: { type: string, enum: [simulated, aws] }
+        agent_topology: { type: string, enum: [single, multi] }
+
+    ChatRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt: { type: string, minLength: 1, maxLength: 4000 }
+        session_id: { type: string, default: web-session-1, maxLength: 128 }
+        topology: { type: string, enum: [single, multi] }
+
+    AguiMessage:
+      type: object
+      required: [role, content]
+      properties:
+        id: { type: string, maxLength: 128 }
+        role: { type: string, enum: [user, assistant, system] }
+        content: { type: string, minLength: 1, maxLength: 4000 }
+
+    AguiRunRequest:
+      type: object
+      required: [messages]
+      properties:
+        threadId: { type: string, default: agui-session-1, maxLength: 128 }
+        runId: { type: string, maxLength: 128 }
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/AguiMessage'
+        state:
+          type: object
+          additionalProperties: true
+
+    AgentChatResponse:
+      type: object
+      required: [trace_id, app_mode, topology, model_id, model_tier, answer, runtime_ms]
+      properties:
+        trace_id: { type: string }
+        app_mode: { type: string }
+        topology: { type: string }
+        model_id: { type: string }
+        model_tier: { type: string, enum: [economy, premium] }
+        answer: { type: string }
+        runtime_ms: { type: number }
+        graph_steps:
+          type: array
+          items: { type: string }
+        tool_calls:
+          type: array
+          items: { type: object }
+        citations:
+          type: array
+          items: { type: object }
+        guardrails:
+          type: object
+        pending_approval:
+          type: object
+          nullable: true
+        usage_billing:
+          type: object
+          nullable: true
+
+    ApprovalDecisionRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision: { type: string, enum: [approve, reject] }
+        comment: { type: string, maxLength: 300 }
+
+    ScopedListResponse:
+      type: object
+      required: [tenant_id, project_id, count, items]
+      properties:
+        tenant_id: { type: string }
+        project_id: { type: string }
+        count: { type: integer }
+        items:
+          type: array
+          items: { type: object }
+
+    ProblemDetail:
+      type: object
+      required: [type, title, status, detail, instance]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        trace_id: { type: string, nullable: true }
+
+  securitySchemes:
+    cognito:
+      type: oauth2
+      description: Amazon Cognito JWT Bearer Authorizer (RS256 con Pre-Token Generation V2 per claim tenant_id, project_id, sub e role)
+      flows:
+        authorizationCode:
+          authorizationUrl: https://auth.spazicrm.example.com/oauth2/authorize
+          tokenUrl: https://auth.spazicrm.example.com/oauth2/token
+          scopes:
+            spazicrm/agent.chat: Invocazione conversazionale REST e streaming AG-UI SSE
+            spazicrm/crm.read: Lettura catalogo immobili autorizzati
+            spazicrm/crm.leads.read: Lettura lead nel progetto autorizzato
+            spazicrm/observability.read: Lettura tracce sanitizzate di esecuzione
+            spazicrm/approvals.read: Lettura richieste HITL
+            spazicrm/approvals.decide: Approvazione o rifiuto proposte HITL (manager/admin)
+            spazicrm/billing.read: Lettura FinOps, fatturazione e audit ledger
+            spazicrm/evals.read: Lettura report evaluation e quality gates
+            spazicrm/admin.read: Lettura configurazione tenant e progetti (solo admin)
+      x-amazon-apigateway-authtype: cognito_user_pools
+      x-amazon-apigateway-authorizer:
+        type: cognito_user_pools
+        providerARNs:
+          - arn:aws:cognito-idp:eu-central-1:123456789012:userpool/eu-central-1_PLACEHOLDER
