@@ -1,6 +1,6 @@
 # ADR-0001: Ownership Federata OpenAPI, Pubblicazione verso API Catalog e Debito AWS Production Readiness
 
-- Stato: Proposed
+- Stato: Accepted (D1 chiuso in Fase 2; D2-D4 aperti per deploy AWS)
 - Data: 2026-12-07
 - Decisori: Gennaro (Solution Architect / Platform Owner)
 - Tag: api, gateway, security, aws, mcp
@@ -37,7 +37,7 @@ Scegliamo **Alternativa B**:
   - `tests/test_gateway_contracts.py` garantisce già oggi che nessuna nuova rotta di produzione venga aggiunta senza documentazione OpenAPI e integrazione AWS API Gateway.
   - Il servizio può essere pacchettizzato, venduto o deployato in autonomia presso altri clienti senza dipendere dal catalogo centrale.
 - **Negative / debito accettato:**
-  - **Debito D1 (Catalog Sync)**: oggi `apigw-catalog-mcp/sample-repo/ai-agent/` è una copia manuale dimostrativa; andrà sostituita da una GitHub Action di publish verso S3 / `POST /v1/publish` del Catalog Service.
+  - **Debito D1 (Catalog Sync - CHIUSO)**: la copia manuale dimostrativa è stata rimossa da `api-catalog-mcp-server`; la pubblicazione federata avviene tramite `uv run spazicrm publish-catalog` (`src/spazicrm/api/catalog_publisher.py`) e la GitHub Action `.github/workflows/publish-openapi-catalog.yml` verso `POST /v1/publish` di `api-catalog-service`.
   - **Debito D2 (Cognito JWT RS256)**: in `src/spazicrm/api/app.py` la verifica JWT in `APP_MODE=aws` supporta attualmente `HS256`; prima del deploy con Amazon Cognito reale va aggiunto supporto `RS256` tramite JWKS (`PyJWKClient`) e mapping claim `custom:tenant_id` / Pre-Token Generation V2.
   - **Debito D3 (AWS SigV4 East-West)**: `src/spazicrm/providers/gateway.py` invia `X-AgentCore-Context-Sig` con anti-replay `X-AgentCore-Timestamp`; prima del deploy su AgentCore Gateway reale va aggiunta la firma HTTP AWS `SigV4Auth` (`botocore.auth`) in `APP_MODE=aws`.
   - **Debito D4 (Parametrizzazione Cognito ARN in OpenAPI)**: prima dell'upload S3 per `infra/cloudformation/apigw-north-south-stack.yaml`, la pipeline di deploy deve iniettare il reale `CognitoUserPoolArn` al posto del segnaposto `PLACEHOLDER` e rimuovere/allineare la risorsa `CognitoJwtAuthorizer`.
@@ -46,10 +46,11 @@ Scegliamo **Alternativa B**:
 
 ## Controlli automatici
 
-- **Già attivo**: `tests/test_gateway_contracts.py` verifica OpenAPI 3.0.3, parità 1:1 con le rotte di produzione FastAPI, esclusione endpoint dev-only, `responseTransferMode: STREAM` su `/api/v1/ag-ui`, parità 10 tool in `gateway-targets.yaml` e test HTTP E2E reali su `create_mcp_http_app` (`stateless_http=True`, anti-replay, RBAC).
-- **Da aggiungere in Fase 1 (CI)**:
-  - step CI che blocca il deploy AWS se `PLACEHOLDER` compare nei manifest renderizzati;
-  - step CI di pubblicazione automatica della OpenAPI verso il Catalog Service con gate `governance_report`.
+- **Già attivo (CI + locale)**:
+  - `tests/test_gateway_contracts.py` verifica OpenAPI 3.0.3, parità 1:1 con le rotte di produzione FastAPI, esclusione endpoint dev-only, `responseTransferMode: STREAM` su `/api/v1/ag-ui`, parità 10 tool in `gateway-targets.yaml`, stripping estensioni AWS nel publisher e test HTTP E2E reali su `create_mcp_http_app` (`stateless_http=True`, anti-replay, RBAC).
+  - `.github/workflows/publish-openapi-catalog.yml` esegue i contract test su PR/push e pubblica su `api-catalog-service` al merge su `main`.
+- **Da aggiungere prima del deploy AWS**:
+  - step CI che blocca il deploy AWS se `PLACEHOLDER` compare nei manifest renderizzati.
 
 ## Criteri di revisione
 
@@ -63,4 +64,5 @@ Scegliamo **Alternativa B**:
 - [infra/cloudformation/apigw-north-south-stack.yaml](../../infra/cloudformation/apigw-north-south-stack.yaml)
 - [infra/agentcore/gateway-targets.yaml](../../infra/agentcore/gateway-targets.yaml)
 - [tests/test_gateway_contracts.py](../../tests/test_gateway_contracts.py)
-- `api-gateway-catalog-mcp/docs/adr/0001-catalog-service-mcp-split-and-federated-openapi.md`
+- `api-catalog-mcp-server/docs/adr/0001-catalog-service-mcp-split-and-federated-openapi.md`
+- `.github/workflows/publish-openapi-catalog.yml`

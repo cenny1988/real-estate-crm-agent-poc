@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import uvicorn
 import yaml
 
@@ -291,3 +292,97 @@ def test_when_app_mode_is_aws_rejects_non_https_and_untrusted_hosts_fail_closed(
     )
     ssrf_client = AgentCoreGatewayClient(ssrf_settings, CRMRepository(ssrf_settings.crm_db_path))
     assert ssrf_client._remote_gateway_mode() is None
+
+
+def test_when_publishing_openapi_to_catalog_strips_apigw_extensions_and_enforces_url_and_token() -> None:
+    from spazicrm.api.catalog_publisher import (
+        build_catalog_payload,
+        publish_openapi_to_catalog,
+    )
+
+    openapi_path = PROJECT_ROOT / "infra" / "openapi" / "spazicrm-api.yaml"
+    payload = build_catalog_payload(openapi_path, domain="ai-agent")
+    assert payload["domain"] == "ai-agent"
+    assert "x-amazon-apigateway" not in payload["public_openapi_yaml"]
+    assert "x-amazon-apigateway-integration" in payload["raw_openapi_yaml"]
+
+    for bad_url in (
+        "http://evil.example.com:8003",
+        "https://user:pass@catalog.example.com",
+        "https://user@catalog.example.com",
+        "https://catalog.example.com?foo=bar",
+        "https://catalog.example.com#frag",
+        "https://",
+    ):
+        with pytest.raises(ValueError):
+            publish_openapi_to_catalog(
+                openapi_path,
+                catalog_url=bad_url,
+                publish_token="tok-123",
+            )
+    with pytest.raises(ValueError):
+        publish_openapi_to_catalog(
+            openapi_path,
+            catalog_url="http://127.0.0.1:8003",
+            publish_token="",
+        )
+
+    redirect_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+        )
+    )
+    with pytest.raises(RuntimeError, match="302"):
+        publish_openapi_to_catalog(
+            openapi_path,
+            catalog_url="http://127.0.0.1:8003",
+            publish_token="secret-publish-token-value",
+            http_client=redirect_client,
+        )
+
+    def failing_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    err_client = httpx.Client(transport=httpx.MockTransport(failing_transport))
+    with pytest.raises(RuntimeError) as net_exc:
+        publish_openapi_to_catalog(
+            openapi_path,
+            catalog_url="http://127.0.0.1:8003",
+            publish_token="secret-publish-token-value",
+            http_client=err_client,
+        )
+    assert "secret-publish-token-value" not in str(net_exc.value)
+
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        captured["body"] = request.read().decode("utf-8")
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "domain": {"domain": "ai-agent", "operations_count": 14},
+                "written_files": ["openapi.yaml", "raw/openapi.yaml"],
+                "governance": {
+                    "missing_summary": 0,
+                    "missing_operation_id": 0,
+                    "undocumented_in_public_spec": 0,
+                    "missing_integration": 0,
+                },
+            },
+        )
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = publish_openapi_to_catalog(
+        openapi_path,
+        catalog_url="http://127.0.0.1:8003",
+        domain="ai-agent",
+        publish_token="secret-publish-token",
+        http_client=mock_client,
+    )
+    assert result["ok"] is True
+    assert result["domain"]["operations_count"] == 14
+    assert captured["url"] == "http://127.0.0.1:8003/v1/publish"
+    assert captured["auth"] == "Bearer secret-publish-token"

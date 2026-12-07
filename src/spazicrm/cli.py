@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -297,6 +298,63 @@ def mcp(
     init_and_seed_db(settings.resolve_path(settings.crm_db_path))
     app_asgi = create_mcp_http_app(settings, host=host)
     uvicorn.run(app_asgi, host=host, port=port)
+
+
+@app.command("publish-catalog")
+def publish_catalog(
+    url: str = typer.Option(
+        "http://127.0.0.1:8003",
+        envvar="CATALOG_SERVICE_URL",
+        help="URL base di api-catalog-service.",
+    ),
+    domain: str = typer.Option("ai-agent", help="Nome dominio nel catalogo centrale."),
+    openapi_path: Path = typer.Option(
+        Path("infra/openapi/spazicrm-api.yaml"),
+        help="Percorso della specifica OpenAPI North-South.",
+    ),
+    fail_on_governance_issues: bool = typer.Option(
+        True,
+        help="Blocca la pubblicazione se il governance gate rileva issue.",
+    ),
+) -> None:
+    from spazicrm.api.catalog_publisher import publish_openapi_to_catalog
+
+    settings = get_settings()
+    resolved_openapi = openapi_path if openapi_path.is_absolute() else settings.resolve_path(openapi_path)
+    token = os.environ.get("CATALOG_PUBLISH_TOKEN", "")
+    try:
+        result = publish_openapi_to_catalog(
+            resolved_openapi,
+            catalog_url=url,
+            domain=domain,
+            publish_token=token,
+            fail_on_governance_issues=fail_on_governance_issues,
+        )
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        console.print(Panel(str(exc), title="Pubblicazione Catalogo Fallita", border_style="red"))
+        raise typer.Exit(code=1)
+
+    domain_info = result.get("domain") if isinstance(result.get("domain"), dict) else {}
+    domain_name = domain_info.get("domain", result.get("domain", domain))
+    ops_count = domain_info.get("operations_count", result.get("operations_count", 0))
+    gov_summary = result.get("governance") if isinstance(result.get("governance"), dict) else {}
+    blocking_issues = (
+        int(gov_summary.get("missing_summary", 0))
+        + int(gov_summary.get("missing_operation_id", 0))
+        + int(gov_summary.get("undocumented_in_public_spec", 0))
+        + int(gov_summary.get("missing_integration", 0))
+    )
+    console.print(
+        Panel(
+            (
+                f"Dominio pubblicato: [bold]{domain_name}[/]\n"
+                f"Operazioni indicizzate: [bold]{ops_count}[/]\n"
+                f"Governance blocking issues: [bold]{blocking_issues}[/]"
+            ),
+            title="API Catalog Publish — OK",
+            border_style="green",
+        )
+    )
 
 
 @app.command()

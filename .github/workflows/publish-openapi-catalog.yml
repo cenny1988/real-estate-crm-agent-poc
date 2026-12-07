@@ -1,0 +1,75 @@
+name: Publish OpenAPI to API Catalog
+
+on:
+  pull_request:
+    paths:
+      - "infra/openapi/spazicrm-api.yaml"
+      - "src/spazicrm/api/**"
+      - "tests/test_gateway_contracts.py"
+  push:
+    branches:
+      - main
+    paths:
+      - "infra/openapi/spazicrm-api.yaml"
+      - "src/spazicrm/api/**"
+      - "tests/test_gateway_contracts.py"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Run gateway and OpenAPI contract tests
+        run: uv run pytest tests/test_gateway_contracts.py -v
+
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    environment: catalog-publish
+    concurrency:
+      group: catalog-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Publish OpenAPI to api-catalog-service
+        if: vars.CATALOG_SERVICE_URL != ''
+        env:
+          CATALOG_SERVICE_URL: ${{ vars.CATALOG_SERVICE_URL }}
+          CATALOG_PUBLISH_TOKEN: ${{ secrets.CATALOG_PUBLISH_TOKEN }}
+        run: |
+          uv run spazicrm publish-catalog \
+            --url "$CATALOG_SERVICE_URL" \
+            --domain ai-agent \
+            --openapi-path infra/openapi/spazicrm-api.yaml

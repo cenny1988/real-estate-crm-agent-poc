@@ -52,6 +52,10 @@ AGENTCORE_GATEWAY_URL=http://127.0.0.1:8002/mcp uv run spazicrm serve
 ## Gateway North-South & East-West (AWS)
 
 - **North-South (AWS API Gateway REST Regional)**: specifica OpenAPI 3.0.3 in [`infra/openapi/spazicrm-api.yaml`](infra/openapi/spazicrm-api.yaml) (con `responseTransferMode: STREAM` su `POST /api/v1/ag-ui` e `BUFFERED` sugli endpoint REST) + stack CloudFormation in [`infra/cloudformation/apigw-north-south-stack.yaml`](infra/cloudformation/apigw-north-south-stack.yaml).
+- **Pubblicazione federata verso `api-catalog-service`**: la OpenAPI resta Source of Truth in questo repo e viene pubblicata su `api-catalog-service` (`POST /v1/publish`, con stripping automatico delle estensioni `x-amazon-apigateway-*` per la spec pubblica) via CLI o GitHub Action (`.github/workflows/publish-openapi-catalog.yml`):
+  ```bash
+  CATALOG_PUBLISH_TOKEN=dev-catalog-publish-token-change-in-prod-32b uv run spazicrm publish-catalog --url http://127.0.0.1:8003 --domain ai-agent
+  ```
 - **East-West (AgentCore / MCP Gateway)**: manifest in [`infra/agentcore/agentcore.yaml`](infra/agentcore/agentcore.yaml) e catalogo target 10 tool CRM in [`infra/agentcore/gateway-targets.yaml`](infra/agentcore/gateway-targets.yaml).
 
 ## Test automatici
