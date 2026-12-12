@@ -2,7 +2,7 @@
 
 PoC enterprise-ready di agente conversazionale aziendale per un **CRM multi-tenant di vendita e affitto di spazi** (uffici, appartamenti, locali commerciali, coworking) costruito con **LangGraph**, **Amazon Bedrock** e **Amazon Bedrock AgentCore**.
 
-Documentazione architetturale e piano FinOps completo: [`docs/poc_plan.md`](docs/poc_plan.md).
+Decisioni architetturali (ADR): [`docs/adr/`](docs/adr/).
 
 ## Caratteristiche principali
 
