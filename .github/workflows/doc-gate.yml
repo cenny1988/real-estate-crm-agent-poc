@@ -1,0 +1,165 @@
+name: Doc Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+      - develop
+      - "release/*"
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+  push:
+    branches:
+      - main
+      - master
+      - "release/*"
+    tags:
+      - "v*"
+  workflow_call:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  doc-gate:
+    name: Verify /doc updated before release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check canonical /doc update
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          SKIP_LABEL_MATCHED: ${{ contains(github.event.pull_request.labels.*.name, 'skip-doc-check') }}
+        run: |
+          set -euo pipefail
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          DOC_GATE_IGNORE_REGEX='^(doc/|README\.md$|CHANGELOG\.md$|LICENSE$|\.gitignore$|\.editorconfig$)'
+
+          is_canonical_doc() {
+            case "$1" in
+              doc/index.md|\
+              doc/domain.md|\
+              doc/architecture.md|\
+              doc/contracts.md|\
+              doc/flows.md|\
+              doc/dependencies.md|\
+              doc/decisions.md|\
+              doc/known-pitfalls.md)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          BASE_REF=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ]; then
+            BASE_REF="$PUSH_BEFORE_SHA"
+          fi
+
+          RESOLVED_BASE=""
+          if [ -n "$BASE_REF" ] && [ "$BASE_REF" != "$ZERO_SHA" ]; then
+            RESOLVED_BASE=$(git merge-base "$BASE_REF" HEAD)
+          elif git describe --exact-match --tags HEAD >/dev/null 2>&1; then
+            PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+            if [ -n "$PREV_TAG" ]; then
+              RESOLVED_BASE=$(git rev-parse --verify "${PREV_TAG}^{commit}")
+            elif git rev-parse --verify HEAD~1^{commit} >/dev/null 2>&1; then
+              RESOLVED_BASE=$(git rev-parse --verify HEAD~1^{commit})
+            fi
+          elif git rev-parse --verify HEAD~1^{commit} >/dev/null 2>&1; then
+            RESOLVED_BASE=$(git rev-parse --verify HEAD~1^{commit})
+          fi
+
+          if [ -n "$RESOLVED_BASE" ]; then
+            DIFF_LINES=$(git diff --name-status --no-renames "$RESOLVED_BASE" HEAD)
+            COMMIT_MESSAGES=$(git log --format=%B "${RESOLVED_BASE}..HEAD")
+          else
+            DIFF_LINES=$(git diff-tree --no-commit-id --name-status --no-renames -r --root HEAD)
+            COMMIT_MESSAGES=$(git log -1 --format=%B HEAD)
+          fi
+
+          NON_CANONICAL_DOCS=()
+          CANONICAL_DOCS=()
+          CODE_CHANGES=()
+
+          while IFS=$'\t' read -r status file_path; do
+            [ -z "${status:-}" ] && continue
+            [ -z "${file_path:-}" ] && continue
+
+            case "$file_path" in
+              doc/*)
+                if [ "$status" != "D" ]; then
+                  if is_canonical_doc "$file_path"; then
+                    CANONICAL_DOCS+=("$file_path")
+                  else
+                    NON_CANONICAL_DOCS+=("$file_path")
+                  fi
+                else
+                  if is_canonical_doc "$file_path"; then
+                    CANONICAL_DOCS+=("$file_path")
+                  fi
+                fi
+                ;;
+            esac
+
+            if ! printf '%s\n' "$file_path" | grep -Eq "$DOC_GATE_IGNORE_REGEX"; then
+              CODE_CHANGES+=("$file_path")
+            fi
+          done <<< "$DIFF_LINES"
+
+          if [ "${#NON_CANONICAL_DOCS[@]}" -gt 0 ]; then
+            echo "FAIL: Non-canonical file(s) found under /doc (closed structure violated):" >&2
+            printf '  - %s\n' "${NON_CANONICAL_DOCS[@]}" >&2
+            echo "Allowed files: doc/index.md, doc/domain.md, doc/architecture.md, doc/contracts.md, doc/flows.md, doc/dependencies.md, doc/decisions.md, doc/known-pitfalls.md" >&2
+            exit 1
+          fi
+
+          if [ "${#CODE_CHANGES[@]}" -eq 0 ]; then
+            echo "PASS: No code or config changes requiring /doc update."
+            exit 0
+          fi
+
+          if [ "${#CANONICAL_DOCS[@]}" -gt 0 ]; then
+            echo "PASS: Canonical /doc file(s) updated alongside code changes:"
+            printf '  - %s\n' "${CANONICAL_DOCS[@]}"
+            exit 0
+          fi
+
+          if [ "$SKIP_LABEL_MATCHED" = "true" ]; then
+            echo "PASS: /doc update bypassed via PR label 'skip-doc-check'."
+            exit 0
+          fi
+
+          BYPASS_TRAILER=$(printf '%s\n' "$COMMIT_MESSAGES" | grep -Eim1 '^Docs-Impact:[[:space:]]*none[[:space:]]*-[[:space:]]*[^[:space:]]' || true)
+          if [ -n "$BYPASS_TRAILER" ]; then
+            echo "PASS: /doc update bypassed via commit trailer: ${BYPASS_TRAILER}"
+            exit 0
+          fi
+
+          echo "FAIL: Code/config changes detected without updating canonical /doc files." >&2
+          echo "Changed files triggering doc-gate:" >&2
+          printf '  - %s\n' "${CODE_CHANGES[@]}" >&2
+          echo "" >&2
+          echo "Update the relevant canonical /doc file(s) or provide an explicit bypass:" >&2
+          echo "  - PR label: skip-doc-check" >&2
+          echo "  - Commit trailer: Docs-Impact: none - <reason>" >&2
+          exit 1
