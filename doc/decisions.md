@@ -2,7 +2,7 @@
 
 ## ADR-0001: Ownership federata OpenAPI e readiness AWS API Gateway
 
-Riferimento: `docs/adr/0001-federated-openapi-ownership-and-aws-gateway-readiness.md` (Stato: `Implemented` con debiti D2-D4 aperti per deploy AWS, 2026-12-07).
+Riferimento: [ADR - Separazione API Catalog Service da MCP Server e Ownership Federata OpenAPI](https://app.notion.com/p/4341247bcc57819bb88ff55365a5455e) su Notion Dev Hub (`Wiki & Docs`, Stato: `Implemented` con debiti D2-D4 aperti per deploy AWS, 2026-12-07).
 
 - **Decisione:** `infra/openapi/spazicrm-api.yaml` rimane Single Source of Truth in questo repo; la pubblicazione verso `api-catalog-service` avviene automaticamente in CI (`publish-openapi-catalog.yml`) o via CLI (`spazicrm publish-catalog`) senza dipendenza runtime dal catalogo.
 - **Debiti bloccanti prima del deploy AWS:**
@@ -12,7 +12,7 @@ Riferimento: `docs/adr/0001-federated-openapi-ownership-and-aws-gateway-readines
 
 ## ADR-0002: OpenAPI pubblico e overlay AWS Gateway privato
 
-Riferimento: `docs/adr/0002-public-openapi-and-private-gateway-overlay.md` (Stato: `Proposed`, 2026-12-07).
+Riferimento: [ADR - Isolamento Spec raw AWS e Policy Repo Pubblici (Opzione A)](https://app.notion.com/p/4341247bcc5781cf85f5f8d3120f0b24) su Notion Dev Hub (`Wiki & Docs`, Stato: `Proposed`, 2026-12-07).
 
 - **Decisione proposta (Opzione A):** prima di introdurre topologia AWS reale in un repo pubblico, mantenere `infra/openapi/spazicrm-api.yaml` privo di `x-amazon-apigateway-*`, spostare l'overlay AWS in repo/S3 privato (`*.apigw-overlay.yaml`), introdurre un test di contratto bloccante e aggiungere `--raw-overlay` a `spazicrm publish-catalog`. (Da superare se il repo passa a `private`.)
 
