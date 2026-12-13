@@ -1,0 +1,98 @@
+name: Sync Notion Tasks
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - ready_for_review
+      - converted_to_draft
+      - edited
+      - labeled
+      - unlabeled
+      - closed
+  push:
+    branches:
+      - "**"
+
+jobs:
+  forward-to-dev-hub:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Dispatch event to private dev-hub-ops
+        env:
+          DISPATCH_TOKEN: ${{ secrets.DEV_HUB_DISPATCH_TOKEN }}
+          HUB_REPO: "cenny1988/dev-hub-ops"
+          HUB_WORKFLOW: "sync-notion-tasks.yml"
+          HUB_REF: "main"
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+
+          const token = process.env.DISPATCH_TOKEN;
+          if (!token) {
+            console.log("DEV_HUB_DISPATCH_TOKEN non disponibile (es. PR da fork): dispatch saltato.");
+            process.exit(0);
+          }
+
+          const eventName = process.env.GITHUB_EVENT_NAME || "";
+          const raw = fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8");
+          const ev = JSON.parse(raw);
+
+          const compact = {
+            event_name: eventName,
+            action: ev.action || "",
+            ref: ev.ref || "",
+            repository: {
+              full_name: ev.repository?.full_name || "",
+              default_branch: ev.repository?.default_branch || "main",
+              html_url: ev.repository?.html_url || "",
+            },
+          };
+
+          if (eventName === "pull_request" && ev.pull_request) {
+            compact.pull_request = {
+              title: (ev.pull_request.title || "").slice(0, 500),
+              body: (ev.pull_request.body || "").slice(0, 4000),
+              html_url: ev.pull_request.html_url || "",
+              merged: Boolean(ev.pull_request.merged),
+              head: { ref: ev.pull_request.head?.ref || "" },
+              labels: (ev.pull_request.labels || []).map((l) => ({ name: l.name || "" })),
+            };
+          } else if (eventName === "push") {
+            compact.commits = (ev.commits || []).slice(0, 20).map((c) => ({
+              message: (c.message || "").slice(0, 500),
+              url: c.url || "",
+            }));
+          }
+
+          async function dispatch() {
+            const url = `https://api.github.com/repos/${process.env.HUB_REPO}/actions/workflows/${process.env.HUB_WORKFLOW}/dispatches`;
+            const res = await fetch(url, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                ref: process.env.HUB_REF,
+                inputs: { event_json: JSON.stringify(compact) },
+              }),
+            });
+
+            if (!res.ok) {
+              const text = await res.text();
+              throw new Error(`Dispatch fallito (HTTP ${res.status}): ${text}`);
+            }
+            console.log(`Evento '${eventName}' inoltrato a ${process.env.HUB_REPO}.`);
+          }
+
+          dispatch().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
