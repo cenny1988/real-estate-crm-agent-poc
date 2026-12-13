@@ -98,6 +98,7 @@ jobs:
           fi
 
           NON_CANONICAL_DOCS=()
+          FORBIDDEN_DOCS_DIR=()
           CANONICAL_DOCS=()
           CODE_CHANGES=()
 
@@ -119,12 +120,23 @@ jobs:
                   fi
                 fi
                 ;;
+              docs/*)
+                if [ "$status" != "D" ]; then
+                  FORBIDDEN_DOCS_DIR+=("$file_path")
+                fi
+                ;;
             esac
 
             if ! printf '%s\n' "$file_path" | grep -Eq "$DOC_GATE_IGNORE_REGEX"; then
               CODE_CHANGES+=("$file_path")
             fi
           done <<< "$DIFF_LINES"
+
+          if [ "${#FORBIDDEN_DOCS_DIR[@]}" -gt 0 ]; then
+            echo "FAIL: Forbidden file(s) found under docs/ (use canonical /doc or Notion Wiki & Docs instead):" >&2
+            printf '  - %s\n' "${FORBIDDEN_DOCS_DIR[@]}" >&2
+            exit 1
+          fi
 
           if [ "${#NON_CANONICAL_DOCS[@]}" -gt 0 ]; then
             echo "FAIL: Non-canonical file(s) found under /doc (closed structure violated):" >&2

@@ -15,7 +15,7 @@ Backend conversazionale multi-tenant per CRM immobiliare commerciale/residenzial
   - `src/spazicrm/` (`config.py`, `cli.py`, `api/`, `agent/`, `agentcore/`, `crm/`, `billing/`, `providers/`, `evals/`).
   - `infra/` (`openapi/spazicrm-api.yaml`, `agentcore/`, `cloudformation/`).
   - `data/` (`knowledge_base/*.md` + file runtime SQLite/JSONL/JSON in `.gitignore`).
-  - `docs/adr/` (ADR-0001, ADR-0002) e `tests/` (7 moduli pytest).
+  - `tests/` (7 moduli pytest).
   - `.github/workflows/` (`doc-gate.yml`, `publish-openapi-catalog.yml`).
 
 | File | Contenuto |

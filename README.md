@@ -2,7 +2,7 @@
 
 PoC enterprise-ready di agente conversazionale aziendale per un **CRM multi-tenant di vendita e affitto di spazi** (uffici, appartamenti, locali commerciali, coworking) costruito con **LangGraph**, **Amazon Bedrock** e **Amazon Bedrock AgentCore**.
 
-Decisioni architetturali (ADR): [`docs/adr/`](docs/adr/).
+Decisioni architetturali (ADR): [`doc/decisions.md`](doc/decisions.md) (ADR estesi su Notion Dev Hub `Wiki & Docs`).
 
 ## Caratteristiche principali
 
