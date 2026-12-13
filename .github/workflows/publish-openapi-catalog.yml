@@ -39,8 +39,15 @@ jobs:
       - name: Run gateway and OpenAPI contract tests
         run: uv run pytest tests/test_gateway_contracts.py -v
 
+  doc-gate:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/doc-gate.yml
+
   publish:
-    needs: validate
+    needs:
+      - validate
+      - doc-gate
     runs-on: ubuntu-latest
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     environment: catalog-publish
