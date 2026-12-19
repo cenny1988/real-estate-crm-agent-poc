@@ -21,10 +21,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Dispatch event to private dev-hub-ops
+      - name: Dispatch event to private infra-dev-hub
         env:
           DISPATCH_TOKEN: ${{ secrets.DEV_HUB_DISPATCH_TOKEN }}
-          HUB_REPO: "cenny1988/dev-hub-ops"
+          HUB_REPO: "cenny1988/infra-dev-hub"
           HUB_WORKFLOW: "sync-notion-tasks.yml"
           HUB_REF: "main"
         run: |
