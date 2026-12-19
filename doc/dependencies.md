@@ -25,4 +25,4 @@
   1. `validate`: `uv sync --frozen --python 3.12` + `uv run pytest tests/test_gateway_contracts.py -v`.
   2. `doc-gate`: richiama `./.github/workflows/doc-gate.yml`.
   3. `publish`: `needs: [validate, doc-gate]`, gira su `main` (`environment: catalog-publish`, `concurrency` serializzata) ed esegue `spazicrm publish-catalog --domain ai-agent` se `vars.CATALOG_SERVICE_URL` è valorizzata usando `secrets.CATALOG_PUBLISH_TOKEN`.
-- `sync-notion.yml`: inoltra eventi PR e push verso `cenny1988/dev-hub-ops` (`sync-notion-tasks.yml`) tramite `secrets.DEV_HUB_DISPATCH_TOKEN`.
+- `sync-notion.yml`: inoltra eventi PR e push verso `cenny1988/infra-dev-hub` (`sync-notion-tasks.yml`) tramite `secrets.DEV_HUB_DISPATCH_TOKEN`.
